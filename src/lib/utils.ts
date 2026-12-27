@@ -256,6 +256,21 @@ export function isValidSubmissionFileUrl(url: string | undefined): boolean {
   return isValidHttpOrUploadUrl(url) || isSubmissionFileRef(url);
 }
 
+export const PAYMENT_FILE_SCHEME = 'firestore-payment://';
+
+export function isPaymentFileRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(PAYMENT_FILE_SCHEME));
+}
+
+export function getPaymentFileId(url: string | undefined): string {
+  if (!url || !url.startsWith(PAYMENT_FILE_SCHEME)) return '';
+  return url.slice(PAYMENT_FILE_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
+export function isValidPaymentFileUrl(url: string | undefined): boolean {
+  return isValidHttpOrUploadUrl(url) || isPaymentFileRef(url);
+}
+
 export function getSubmissionStatusMeta(status: string): {
   label: string;
   bg: string;
@@ -295,17 +310,31 @@ export function getSubmissionStatusMeta(status: string): {
   }
 }
 
+function extractDecodedPath(url?: string): string {
+  if (!url) return '';
+  const withoutQuery = url.split('?')[0].split('#')[0];
+  try {
+    return decodeURIComponent(withoutQuery).toLowerCase();
+  } catch {
+    return withoutQuery.toLowerCase();
+  }
+}
+
 export function isImageFile(url?: string, fileType?: string, fileName?: string): boolean {
   if (fileType && fileType.toLowerCase().startsWith('image/')) return true;
   if (fileType && fileType.toLowerCase() === 'image') return true;
-  const target = (url || fileName || '').split('?')[0].toLowerCase();
-  return target.endsWith('.jpg') || target.endsWith('.jpeg') || target.endsWith('.png');
+  const path = extractDecodedPath(url);
+  const name = (fileName || '').toLowerCase();
+  const extMatch = (s: string) =>
+    s.endsWith('.jpg') || s.endsWith('.jpeg') || s.endsWith('.png') || s.endsWith('.webp');
+  return extMatch(path) || extMatch(name);
 }
 
 export function isPdfFile(url?: string, fileType?: string, fileName?: string): boolean {
   if (fileType && fileType.toLowerCase().includes('pdf')) return true;
-  const target = (url || fileName || '').split('?')[0].toLowerCase();
-  return target.endsWith('.pdf');
+  const path = extractDecodedPath(url);
+  const name = (fileName || '').toLowerCase();
+  return path.endsWith('.pdf') || name.endsWith('.pdf');
 }
 
 export function buildUploadDownloadUrl(url: string, fileName?: string): string {

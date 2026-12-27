@@ -300,8 +300,11 @@
         "transactionId": { "type": "string", "maxLength": 64 },
         "transactionIdKey": { "type": "string", "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
         "paymentDate": { "type": "string", "maxLength": 20 },
-        "screenshotUrl": { "type": "string", "maxLength": 300 },
+        "screenshotUrl": { "type": "string", "maxLength": 600 },
         "screenshotName": { "type": "string", "maxLength": 180 },
+        "screenshotMimeType": { "type": "string", "maxLength": 80 },
+        "screenshotSize": { "type": "number" },
+        "screenshotStoragePath": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["under_review", "approved", "rejected"] },
         "rejectionReason": { "type": "string", "maxLength": 400 },
         "reviewedBy": { "type": "string", "maxLength": 128 },
@@ -330,6 +333,23 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PaymentProofFile": {
+      "title": "PaymentProofFile",
+      "description": "Encoded student payment receipt screenshot stored in Firestore while Firebase Storage is not enabled.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 32 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "application/pdf"] },
+        "fileType": { "type": "string", "enum": ["image", "pdf"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["paymentId", "studentId", "authUid", "fileName", "mimeType", "fileType", "size", "dataUrl", "createdAt"]
     },
     "TransactionIdLock": {
       "title": "TransactionIdLock",
@@ -507,6 +527,7 @@
     "/submissionFiles/{submissionId}": { "schema": "SubmissionFile", "description": "Fallback assignment submission files for static hosting without Express uploads" },
     "/feeRecords/{feeId}": { "schema": "FeeRecord", "description": "Monthly fee records per student" },
     "/payments/{paymentId}": { "schema": "Payment", "description": "Manual payment proofs" },
+    "/paymentProofFiles/{paymentId}": { "schema": "PaymentProofFile", "description": "Payment proof screenshots stored in Firestore while Firebase Storage is not enabled" },
     "/transactionIds/{txKey}": { "schema": "TransactionIdLock", "description": "Unique transaction ID locks" },
     "/notifications/{notificationId}": { "schema": "Notification", "description": "Student notifications" },
     "/notificationReads/{readId}": { "schema": "NotificationRead", "description": "Per-student read receipts for broadcast notifications" },

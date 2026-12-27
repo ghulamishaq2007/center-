@@ -324,7 +324,7 @@ service cloud.firestore {
         && isStr(d.studentName, 2, 120)
         && isOptStr(d, 'courseId', 128)
         && isOptStr(d, 'batchId', 128)
-        && isSafeSubmissionFileUrl(d.fileUrl, 300) && d.fileUrl != ''
+        && isSafeSubmissionFileUrl(d.fileUrl, 600) && d.fileUrl != ''
         && isStr(d.fileName, 1, 180)
         && isOptStr(d, 'fileType', 100)
         && isOptStr(d, 'submissionDate', 20)
@@ -394,6 +394,34 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
+    function isSafePaymentFileUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-payment://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
+    function isValidPaymentProofFile(d) {
+      return d.keys().hasAll(['paymentId', 'studentId', 'authUid', 'fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'createdAt'])
+        && d.keys().hasOnly(['paymentId', 'studentId', 'authUid', 'fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'createdAt'])
+        && isValidId(d.paymentId)
+        && isValidId(d.studentId) && d.studentId.size() <= 32
+        && isStr(d.authUid, 1, 128)
+        && isStr(d.fileName, 1, 180)
+        && d.mimeType in ['image/jpeg', 'image/png', 'application/pdf']
+        && d.fileType in ['image', 'pdf']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,' ||
+          d.dataUrl[0:28] == 'data:application/pdf;base64,'
+        )
+        && d.createdAt is timestamp;
+    }
+
     function isValidPayment(d) {
       return d.keys().hasAll([
           'feeId', 'studentId', 'authUid', 'studentName', 'courseName', 'month',
@@ -404,8 +432,9 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'feeId', 'studentId', 'authUid', 'studentName', 'courseName', 'month',
           'monthLabel', 'method', 'amount', 'transactionId', 'transactionIdKey',
-          'paymentDate', 'screenshotUrl', 'screenshotName', 'status',
-          'rejectionReason', 'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
+          'paymentDate', 'screenshotUrl', 'screenshotName',
+          'screenshotMimeType', 'screenshotSize', 'screenshotStoragePath',
+          'status', 'rejectionReason', 'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(d.feeId)
         && isValidId(d.studentId) && d.studentId.size() <= 32
@@ -419,8 +448,11 @@ service cloud.firestore {
         && isStr(d.transactionId, 4, 64)
         && isStr(d.transactionIdKey, 4, 64) && d.transactionIdKey.matches('^[A-Z0-9_\\-]+$')
         && isStr(d.paymentDate, 8, 20)
-        && isSafeUrl(d.screenshotUrl, 300) && d.screenshotUrl != ''
+        && isSafePaymentFileUrl(d.screenshotUrl, 600) && d.screenshotUrl != ''
         && isStr(d.screenshotName, 1, 180)
+        && isOptStr(d, 'screenshotMimeType', 80)
+        && isOptNum(d, 'screenshotSize', 0, 10485760)
+        && isOptStr(d, 'screenshotStoragePath', 300)
         && d.status in ['under_review', 'approved', 'rejected']
         && isStr(d.rejectionReason, 0, 400)
         && isStr(d.reviewedBy, 0, 128)
@@ -872,6 +904,25 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionReason', 'reviewedBy', 'reviewedAt', 'updatedAt']);
       allow delete: if false;
+    }
+
+    // 11b. Fallback payment proof screenshots stored in Firestore while Firebase Storage is not provisioned
+    match /paymentProofFiles/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        hasPerm('viewFees') ||
+        hasPerm('manageFees') ||
+        hasPerm('approvePayments') ||
+        hasPerm('accessReports') ||
+        (isSignedIn() && resource != null && existing().authUid == request.auth.uid)
+      );
+      allow list: if false;
+      allow create: if isValidId(paymentId) && isSignedIn() && isValidPaymentProofFile(incoming())
+        && incoming().paymentId == paymentId
+        && incoming().authUid == request.auth.uid
+        && isActiveStudentById(incoming().studentId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(paymentId) && isOwner();
     }
 
     // 12. Transaction ID deduplication lock (prevents duplicate transaction IDs)

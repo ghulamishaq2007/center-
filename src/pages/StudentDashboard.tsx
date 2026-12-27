@@ -38,17 +38,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { BrandMark } from '../components/BrandMark';
 import { FeeReceiptModal } from '../components/FeeReceiptModal';
 import { Modal } from '../components/Modal';
-import { SubmissionFileActionLink } from '../components/SubmissionFileLink';
+import { SubmissionFileActionLink, SubmissionFileViewer } from '../components/SubmissionFileLink';
 import { useAuth } from '../context/AuthContext';
 import {
   OperationType,
-  UploadUnavailableHtmlError,
   db,
   handleFirestoreError,
-  uploadFileSecurely,
+  isFirebaseStorageAvailable,
+  uploadToFirebaseStorage,
 } from '../lib/firebase';
 import { loadInstituteSettings, submitManualPaymentProof } from '../lib/firestoreService';
-import { uploadSubmissionFileToFirestore } from '../lib/submissionFiles';
+import {
+  uploadPaymentProofToFirestore,
+  uploadSubmissionFileToFirestore,
+} from '../lib/submissionFiles';
 import type {
   AppRoute,
   Assignment,
@@ -68,6 +71,7 @@ import {
   formatMonthLabel,
   formatPKR,
   formatTimestampDateTime,
+  generateDocId,
   getSubmissionStatusMeta,
   isImageFile,
   isPdfFile,
@@ -153,6 +157,8 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
   const [payDate, setPayDate] = useState(currentDateKey());
   const [payFile, setPayFile] = useState<File | null>(null);
   const [payBusy, setPayBusy] = useState(false);
+  const payInFlightRef = useRef(false);
+  const [payProgress, setPayProgress] = useState<number | null>(null);
   const [payError, setPayError] = useState('');
   const [paySuccess, setPaySuccess] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -164,6 +170,7 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
   const [submitPreviewUrl, setSubmitPreviewUrl] = useState<string | null>(null);
   const [submitBusy, setSubmitBusy] = useState(false);
   const submitInFlightRef = useRef(false);
+  const [submitProgress, setSubmitProgress] = useState<number | null>(null);
   const [submitError, setSubmitError] = useState('');
   const [submitSuccess, setSubmitSuccess] = useState<{
     assignmentTitle: string;
@@ -465,9 +472,15 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
 
   const handlePaymentSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!payFee || !student || !user) return;
+    if (payInFlightRef.current || payBusy || !payFee || !student || !user) return;
     setPayError('');
     setPaySuccess('');
+    setPayProgress(null);
+
+    if (student.status !== 'active') {
+      setPayError('Your student account is inactive. Payment submissions are disabled.');
+      return;
+    }
 
     const amt = Number(payAmount);
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -483,22 +496,61 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
       return;
     }
     if (!payFile) {
-      setPayError('Please upload your payment confirmation screenshot (JPG, PNG, or PDF).');
+      setPayError('Please upload your payment confirmation screenshot (JPG, JPEG, PNG, or PDF).');
+      return;
+    }
+    if (payFile.size === 0) {
+      setPayError('The selected file is empty. Please choose another file.');
       return;
     }
     if (payFile.size > 5 * 1024 * 1024) {
       setPayError('Payment screenshot must be 5 MB or smaller.');
       return;
     }
-    if (!['image/jpeg', 'image/png', 'application/pdf'].includes(payFile.type)) {
-      setPayError('Only JPG, PNG, and PDF files are allowed for payment proof.');
+    const payExt = payFile.name.toLowerCase().split('.').pop() || '';
+    const payMime = (payFile.type || '').toLowerCase();
+    if (
+      !['jpg', 'jpeg', 'png', 'pdf'].includes(payExt) &&
+      !['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'].includes(payMime)
+    ) {
+      setPayError('Only JPG, JPEG, PNG, and PDF files are allowed for payment proof.');
       return;
     }
 
+    payInFlightRef.current = true;
     setPayBusy(true);
+    setPayProgress(10);
     try {
-      const uploaded = await uploadFileSecurely(payFile, 'payment_proof');
+      const paymentId = generateDocId('pay');
+      const storageReady = await isFirebaseStorageAvailable();
+      let uploaded: {
+        url: string;
+        name: string;
+        mimeType?: string;
+        size?: number;
+        storagePath?: string;
+      };
+      if (storageReady) {
+        uploaded = await uploadToFirebaseStorage({
+          file: payFile,
+          folder: 'payment-proofs',
+          studentId: student.studentId,
+          recordId: paymentId,
+          maxBytes: 5 * 1024 * 1024,
+          onProgress: setPayProgress,
+        });
+      } else {
+        setPayProgress(35);
+        uploaded = await uploadPaymentProofToFirestore({
+          paymentId,
+          studentId: student.studentId,
+          authUid: user.uid,
+          file: payFile,
+        });
+        setPayProgress(85);
+      }
       await submitManualPaymentProof({
+        paymentId,
         fee: payFee,
         student,
         authUid: user.uid,
@@ -508,10 +560,15 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         paymentDate: payDate,
         screenshotUrl: uploaded.url,
         screenshotName: uploaded.name,
+        screenshotMimeType: uploaded.mimeType,
+        screenshotSize: uploaded.size,
+        screenshotStoragePath: uploaded.storagePath,
       });
+      setPayProgress(100);
       setPaySuccess(
-        'Payment proof submitted successfully. Your payment will be reviewed by the admin within 24 hours.'
+        'Payment proof submitted successfully. Your payment will remain Pending Review until the admin approves it.'
       );
+      setPayFile(null);
       await loadAll();
     } catch (err) {
       setPayError(
@@ -520,7 +577,9 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
           : 'Could not submit payment proof. Please try again.'
       );
     } finally {
+      payInFlightRef.current = false;
       setPayBusy(false);
+      setPayProgress(null);
     }
   };
 
@@ -597,9 +656,11 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
 
     submitInFlightRef.current = true;
     setSubmitBusy(true);
+    setSubmitProgress(10);
     let stage: 'upload' | 'save' = 'upload';
     try {
       const subId = existingSub?.id || `${submitAssignment.id}_${student.studentId}`;
+      const storageReady = await isFirebaseStorageAvailable();
       let uploaded: {
         url: string;
         name: string;
@@ -607,26 +668,28 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         fileType: 'image' | 'pdf' | 'document';
         size: number;
       };
-      try {
-        uploaded = await uploadFileSecurely(submitFile, 'submission');
-      } catch (uploadErr) {
-        // When static hosting (e.g. Netlify) returns an HTML page instead of JSON for /api/uploads,
-        // store the validated file in Firestore submissionFiles/{subId} so submissions still work end-to-end.
-        // Real backend JSON errors (400/401/403/413/500) are NEVER swallowed and are shown directly.
-        if (uploadErr instanceof UploadUnavailableHtmlError) {
-          uploaded = await uploadSubmissionFileToFirestore({
-            submissionId: `${submitAssignment.id}_${student.studentId}`,
-            assignmentId: submitAssignment.id,
-            studentId: student.studentId,
-            authUid: user.uid,
-            courseId: student.courseId,
-            batchId: student.batchId,
-            file: submitFile,
-            existingFileExists: Boolean(existingSub && isSubmissionFileRef(existingSub.fileUrl)),
-          });
-        } else {
-          throw uploadErr;
-        }
+      if (storageReady) {
+        uploaded = await uploadToFirebaseStorage({
+          file: submitFile,
+          folder: 'assignment-submissions',
+          studentId: student.studentId,
+          recordId: submitAssignment.id,
+          maxBytes: 8 * 1024 * 1024,
+          onProgress: setSubmitProgress,
+        });
+      } else {
+        setSubmitProgress(35);
+        uploaded = await uploadSubmissionFileToFirestore({
+          submissionId: `${submitAssignment.id}_${student.studentId}`,
+          assignmentId: submitAssignment.id,
+          studentId: student.studentId,
+          authUid: user.uid,
+          courseId: student.courseId,
+          batchId: student.batchId,
+          file: submitFile,
+          existingFileExists: Boolean(existingSub && isSubmissionFileRef(existingSub.fileUrl)),
+        });
+        setSubmitProgress(85);
       }
       stage = 'save';
       const now = new Date();
@@ -716,6 +779,7 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
     } finally {
       submitInFlightRef.current = false;
       setSubmitBusy(false);
+      setSubmitProgress(null);
     }
   };
 
@@ -2114,12 +2178,28 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                   </span>
                   <input
                     type="file"
-                    accept="image/jpeg,image/png,application/pdf"
+                    accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
+                    disabled={payBusy}
                     className="hidden"
                     onChange={(e) => setPayFile(e.target.files?.[0] || null)}
                   />
                 </label>
               </div>
+
+              {payBusy && payProgress !== null && (
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-xs text-slate-600">
+                    <span>Uploading payment proof...</span>
+                    <span className="font-mono font-semibold text-[#1D4ED8]">{payProgress}%</span>
+                  </div>
+                  <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#1D4ED8] transition-all duration-150"
+                      style={{ width: `${payProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {payError && (
                 <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
@@ -2130,6 +2210,7 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={payBusy}
                   onClick={() => setPayFee(null)}
                   className="px-4 py-2.5 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50"
                 >
@@ -2140,7 +2221,7 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                   disabled={payBusy}
                   className="px-5 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
                 >
-                  {payBusy ? 'Submitting...' : 'Submit Payment Proof'}
+                  {payBusy ? 'Uploading & Submitting...' : 'Submit Payment Proof'}
                 </button>
               </div>
             </form>
@@ -2288,6 +2369,20 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                 className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
               />
             </div>
+            {submitBusy && submitProgress !== null && (
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-xs text-slate-600">
+                  <span>Uploading assignment file...</span>
+                  <span className="font-mono font-semibold text-[#1D4ED8]">{submitProgress}%</span>
+                </div>
+                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#1D4ED8] transition-all duration-150"
+                    style={{ width: `${submitProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {submitError && (
               <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
                 {submitError}
@@ -2324,30 +2419,25 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
       >
         {viewScreenshot && (
           <div className="space-y-4">
-            {viewScreenshot.screenshotUrl.toLowerCase().endsWith('.pdf') ? (
-              <iframe
-                src={viewScreenshot.screenshotUrl}
-                title="Payment PDF Proof"
-                className="w-full h-[500px] border border-slate-200 rounded-lg"
-              />
-            ) : (
-              <img
-                src={viewScreenshot.screenshotUrl}
-                alt="Payment screenshot proof"
-                referrerPolicy="no-referrer"
-                className="max-h-[520px] mx-auto rounded-lg border border-slate-200"
-              />
-            )}
+            <SubmissionFileViewer
+              fileUrl={viewScreenshot.screenshotUrl}
+              fileName={viewScreenshot.screenshotName}
+              isImage={!isPdfFile(viewScreenshot.screenshotUrl, viewScreenshot.screenshotMimeType, viewScreenshot.screenshotName)}
+              isPdf={isPdfFile(viewScreenshot.screenshotUrl, viewScreenshot.screenshotMimeType, viewScreenshot.screenshotName)}
+              alt="Payment screenshot proof"
+              imageClassName="max-h-[520px] mx-auto rounded-lg object-contain"
+              iframeClassName="w-full h-[500px] border border-slate-200 rounded-lg bg-white"
+            />
             <div className="flex justify-end">
-              <a
-                href={viewScreenshot.screenshotUrl}
-                target="_blank"
-                rel="noopener noreferrer"
+              <SubmissionFileActionLink
+                fileUrl={viewScreenshot.screenshotUrl}
+                fileName={viewScreenshot.screenshotName}
+                mode="view"
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-[#1D4ED8] border border-slate-200 rounded-lg hover:bg-slate-50"
               >
                 <ExternalLink className="w-4 h-4" />
                 Open Full File
-              </a>
+              </SubmissionFileActionLink>
             </div>
           </div>
         )}

@@ -4,6 +4,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileText,
   Printer,
   RotateCcw,
   Send,
@@ -21,6 +22,7 @@ import {
 import { useMemo, useState, type FormEvent } from 'react';
 import { FeeReceiptModal } from '../FeeReceiptModal';
 import { Modal } from '../Modal';
+import { SubmissionFileActionLink, SubmissionFileThumb, SubmissionFileViewer } from '../SubmissionFileLink';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import {
@@ -45,12 +47,15 @@ import type {
 } from '../../lib/types';
 import {
   downloadCSV,
+  formatFileSize,
   formatMonthLabel,
   formatPKR,
   formatTimestamp,
   generateDocId,
   getFeeStatusMeta,
   getPaymentStatusMeta,
+  isPaymentFileRef,
+  isPdfFile,
 } from '../../lib/utils';
 
 export function FeesManagementSection({
@@ -489,6 +494,7 @@ export function PaymentVerificationSection({
                   <th className="px-4 py-3 font-medium">Student</th>
                   <th className="px-4 py-3 font-medium">Course / Month</th>
                   <th className="px-4 py-3 font-medium">Method &amp; TID</th>
+                  <th className="px-4 py-3 font-medium">Screenshot</th>
                   <th className="px-4 py-3 font-medium text-right">Amount</th>
                   <th className="px-4 py-3 font-medium">Date</th>
                   <th className="px-4 py-3 font-medium">Status</th>
@@ -498,6 +504,8 @@ export function PaymentVerificationSection({
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((p) => {
                   const meta = getPaymentStatusMeta(p.status);
+                  const isPdf = isPdfFile(p.screenshotUrl, p.screenshotMimeType, p.screenshotName);
+                  const hasUrl = Boolean(p.screenshotUrl && p.screenshotUrl.trim());
                   return (
                     <tr key={p.id}>
                       <td className="px-4 py-3.5">
@@ -513,6 +521,36 @@ export function PaymentVerificationSection({
                           {p.method === 'jazzcash' ? 'JazzCash' : 'EasyPaisa'}
                         </p>
                         <p className="text-xs font-mono text-[#0B192C]">{p.transactionId}</p>
+                      </td>
+                      <td className="px-4 py-3.5">
+                        {!hasUrl ? (
+                          <span className="inline-flex items-center px-2 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-md">
+                            Missing
+                          </span>
+                        ) : isPdf ? (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPayment(p)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-[#0B192C] bg-slate-50 border border-slate-200 hover:border-[#1D4ED8] rounded-lg"
+                            title={p.screenshotName || 'View PDF receipt'}
+                          >
+                            <FileText className="w-4 h-4 text-[#1D4ED8]" />
+                            PDF
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPayment(p)}
+                            className="w-14 h-14 rounded-lg overflow-hidden border border-slate-200 hover:border-[#1D4ED8] bg-slate-50 block transition-colors"
+                            title={`Click to preview ${p.screenshotName || 'payment screenshot'}`}
+                          >
+                            <SubmissionFileThumb
+                              fileUrl={p.screenshotUrl}
+                              alt={`Payment proof from ${p.studentName}`}
+                              className="w-full h-full object-cover"
+                            />
+                          </button>
+                        )}
                       </td>
                       <td className="px-4 py-3.5 text-right font-mono tabular-nums font-bold text-[#0B192C]">
                         {formatPKR(p.amount)}
@@ -536,8 +574,19 @@ export function PaymentVerificationSection({
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0B192C] border border-slate-300 hover:bg-slate-50 rounded-md"
                           >
                             <Eye className="w-3.5 h-3.5" />
-                            View
+                            {isPdf ? 'View Receipt' : 'View Image'}
                           </button>
+                          {hasUrl && (
+                            <SubmissionFileActionLink
+                              fileUrl={p.screenshotUrl}
+                              fileName={p.screenshotName || 'payment_proof'}
+                              mode="view"
+                              title="Open uploaded file in new tab"
+                              className="inline-flex items-center p-1.5 text-xs font-medium text-[#1D4ED8] border border-slate-200 hover:bg-blue-50 rounded-md"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </SubmissionFileActionLink>
+                          )}
                           {canApprovePayments && p.status === 'under_review' && (
                             <>
                               <button
@@ -586,61 +635,99 @@ export function PaymentVerificationSection({
         }
         size="lg"
       >
-        {previewPayment && (
-          <div className="space-y-4">
-            {previewPayment.screenshotUrl.toLowerCase().endsWith('.pdf') ? (
-              <iframe
-                src={previewPayment.screenshotUrl}
-                title="Payment Proof PDF"
-                className="w-full h-[500px] border border-slate-200 rounded-lg"
+        {previewPayment && (() => {
+          const isPdf = isPdfFile(
+            previewPayment.screenshotUrl,
+            previewPayment.screenshotMimeType,
+            previewPayment.screenshotName
+          );
+          const sourceLabel = !previewPayment.screenshotUrl
+            ? 'Missing'
+            : previewPayment.screenshotUrl.includes('firebasestorage.googleapis.com')
+            ? 'Firebase Storage'
+            : isPaymentFileRef(previewPayment.screenshotUrl)
+            ? 'Cloud Firestore'
+            : previewPayment.screenshotUrl.startsWith('/api/uploads/')
+            ? 'Legacy Upload Server'
+            : 'External URL';
+          return (
+            <div className="space-y-4">
+              <SubmissionFileViewer
+                fileUrl={previewPayment.screenshotUrl}
+                fileName={previewPayment.screenshotName}
+                isImage={!isPdf}
+                isPdf={isPdf}
+                alt={`Payment screenshot from ${previewPayment.studentName}`}
+                imageClassName="max-h-[520px] mx-auto rounded-lg object-contain"
+                iframeClassName="w-full h-[500px] border border-slate-200 rounded-lg bg-white"
               />
-            ) : (
-              <img
-                src={previewPayment.screenshotUrl}
-                alt="Student payment screenshot"
-                referrerPolicy="no-referrer"
-                className="max-h-[520px] mx-auto rounded-lg border border-slate-200"
-              />
-            )}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-              <a
-                href={previewPayment.screenshotUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-sm font-medium text-[#1D4ED8] hover:underline"
-              >
-                <ExternalLink className="w-4 h-4" />
-                Open original file
-              </a>
-              {previewPayment.status === 'under_review' && (
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = previewPayment;
-                      setPreviewPayment(null);
-                      setRejectTarget(target);
-                    }}
-                    className="px-4 py-2 text-sm font-semibold text-red-700 border border-red-200 rounded-lg hover:bg-red-50"
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2">
+                <span>
+                  <strong className="text-[#0B192C]">File:</strong>{' '}
+                  {previewPayment.screenshotName || 'Unnamed file'}
+                </span>
+                {previewPayment.screenshotMimeType && (
+                  <span>
+                    <strong className="text-[#0B192C]">Type:</strong>{' '}
+                    {previewPayment.screenshotMimeType}
+                  </span>
+                )}
+                {typeof previewPayment.screenshotSize === 'number' && previewPayment.screenshotSize > 0 && (
+                  <span>
+                    <strong className="text-[#0B192C]">Size:</strong>{' '}
+                    {formatFileSize(previewPayment.screenshotSize)}
+                  </span>
+                )}
+                <span>
+                  <strong className="text-[#0B192C]">Storage:</strong> {sourceLabel}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                {previewPayment.screenshotUrl ? (
+                  <SubmissionFileActionLink
+                    fileUrl={previewPayment.screenshotUrl}
+                    fileName={previewPayment.screenshotName || 'payment_proof'}
+                    mode="view"
+                    className="inline-flex items-center gap-1.5 text-sm font-medium text-[#1D4ED8] hover:underline"
                   >
-                    Reject
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = previewPayment;
-                      setPreviewPayment(null);
-                      void handleApprove(target);
-                    }}
-                    className="px-4 py-2 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
-                  >
-                    Approve Payment
-                  </button>
-                </div>
-              )}
+                    <ExternalLink className="w-4 h-4" />
+                    {isPdf ? 'Open PDF in New Tab' : 'View Image in New Tab'}
+                  </SubmissionFileActionLink>
+                ) : (
+                  <span className="text-xs text-amber-800 font-medium">
+                    No file URL saved on this payment record.
+                  </span>
+                )}
+                {canApprovePayments && previewPayment.status === 'under_review' && (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = previewPayment;
+                        setPreviewPayment(null);
+                        setRejectTarget(target);
+                      }}
+                      className="px-4 py-2 text-sm font-semibold text-red-700 border border-red-200 rounded-lg hover:bg-red-50"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = previewPayment;
+                        setPreviewPayment(null);
+                        void handleApprove(target);
+                      }}
+                      className="px-4 py-2 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                    >
+                      Approve Payment
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </Modal>
 
       {/* Reject Reason Modal */}

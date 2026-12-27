@@ -1,6 +1,11 @@
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from './firebase';
-import { SUBMISSION_FILE_SCHEME, getSubmissionFileId } from './utils';
+import {
+  PAYMENT_FILE_SCHEME,
+  SUBMISSION_FILE_SCHEME,
+  getPaymentFileId,
+  getSubmissionFileId,
+} from './utils';
 
 const MAX_DATA_URL_LENGTH = 860_000; // Comfortably below Firestore's 1 MiB document cap
 
@@ -212,6 +217,88 @@ export async function uploadSubmissionFileToFirestore(params: {
   };
 }
 
+export async function uploadPaymentProofToFirestore(params: {
+  paymentId: string;
+  studentId: string;
+  authUid: string;
+  file: File;
+}): Promise<{
+  url: string;
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'application/pdf';
+  fileType: 'image' | 'pdf';
+  size: number;
+}> {
+  const { paymentId, studentId, authUid, file } = params;
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  const typeLower = (file.type || '').toLowerCase();
+  const isPdf = ext === 'pdf' || typeLower === 'application/pdf';
+  const isImg =
+    ['jpg', 'jpeg', 'png'].includes(ext) ||
+    ['image/jpeg', 'image/jpg', 'image/png'].includes(typeLower);
+
+  if (!isPdf && !isImg) {
+    throw new Error('Only JPG, JPEG, PNG, and PDF files are allowed for payment proof.');
+  }
+
+  let dataUrl = '';
+  let mimeType: 'image/jpeg' | 'image/png' | 'application/pdf';
+  let fileType: 'image' | 'pdf';
+
+  if (isPdf) {
+    if (file.size > 620_000) {
+      throw new Error(
+        'PDF payment receipts are limited to 600 KB until Firebase Storage is enabled. Please upload a JPG/PNG screenshot or a smaller PDF.'
+      );
+    }
+    const raw = await readFileAsDataUrl(file);
+    const normalized = raw.startsWith('data:application/pdf;base64,')
+      ? raw
+      : `data:application/pdf;base64,${raw.split(',')[1] || ''}`;
+    if (normalized.length > MAX_DATA_URL_LENGTH || !normalized.includes(';base64,')) {
+      throw new Error(
+        'PDF payment receipts are limited to 600 KB until Firebase Storage is enabled. Please upload a JPG/PNG screenshot or a smaller PDF.'
+      );
+    }
+    dataUrl = normalized;
+    mimeType = 'application/pdf';
+    fileType = 'pdf';
+  } else {
+    const prepared = await prepareImageDataUrl(file);
+    dataUrl = prepared.dataUrl;
+    mimeType = prepared.mimeType;
+    fileType = 'image';
+  }
+
+  const cleanName = file.name.replace(/[^a-zA-Z0-9._\- ]/g, '_').slice(0, 140) || 'payment_proof';
+  await setDoc(doc(db, 'paymentProofFiles', paymentId), {
+    paymentId,
+    studentId,
+    authUid,
+    fileName: cleanName,
+    mimeType,
+    fileType,
+    size: file.size,
+    dataUrl,
+    createdAt: serverTimestamp(),
+  });
+
+  const cacheKey = `payment:${paymentId}`;
+  const cached = blobUrlCache.get(cacheKey);
+  if (cached) {
+    URL.revokeObjectURL(cached);
+  }
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+
+  return {
+    url: `${PAYMENT_FILE_SCHEME}${paymentId}`,
+    name: cleanName,
+    mimeType,
+    fileType,
+    size: file.size,
+  };
+}
+
 function dataUrlToBlob(dataUrl: string): Blob {
   const [header, b64] = dataUrl.split(',');
   const mimeMatch = header.match(/data:([^;]+);base64/);
@@ -225,24 +312,51 @@ function dataUrlToBlob(dataUrl: string): Blob {
 }
 
 export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string> {
-  if (!fileUrl.startsWith(SUBMISSION_FILE_SCHEME)) return fileUrl;
-  const subId = getSubmissionFileId(fileUrl);
-  if (!subId) {
-    throw new Error('Invalid submission file reference.');
+  const isPayment = fileUrl.startsWith(PAYMENT_FILE_SCHEME);
+  const isSubmission = fileUrl.startsWith(SUBMISSION_FILE_SCHEME);
+  if (!isPayment && !isSubmission) return fileUrl;
+
+  const docId = isPayment ? getPaymentFileId(fileUrl) : getSubmissionFileId(fileUrl);
+  if (!docId) {
+    throw new Error('Invalid stored file reference.');
   }
-  const existing = blobUrlCache.get(subId);
+  const cacheKey = isPayment ? `payment:${docId}` : docId;
+  const existing = blobUrlCache.get(cacheKey);
   if (existing) return existing;
 
-  const snap = await getDoc(doc(db, 'submissionFiles', subId));
+  const collectionName = isPayment ? 'paymentProofFiles' : 'submissionFiles';
+  let snap;
+  try {
+    snap = await getDoc(doc(db, collectionName, docId));
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const msg = err instanceof Error ? err.message : '';
+    if (code === 'permission-denied' || msg.toLowerCase().includes('permission')) {
+      throw new Error(
+        isPayment
+          ? 'Permission denied while accessing this payment screenshot. Verify your account has permission to view payment proofs.'
+          : 'Permission denied while accessing this submission file.'
+      );
+    }
+    throw new Error(
+      isPayment
+        ? 'Unable to load the payment screenshot from the database. Please try again.'
+        : 'Unable to load the submission file from the database. Please try again.'
+    );
+  }
   if (!snap.exists()) {
-    throw new Error('Submission file could not be found.');
+    throw new Error(
+      isPayment
+        ? 'Payment screenshot file is missing from the database for this record.'
+        : 'Submission file is missing from the database for this record.'
+    );
   }
   const data = snap.data() as { dataUrl?: string };
   if (!data.dataUrl || !data.dataUrl.startsWith('data:')) {
-    throw new Error('Submission file data is invalid.');
+    throw new Error('Stored file data is invalid or corrupted.');
   }
   const blob = dataUrlToBlob(data.dataUrl);
   const blobUrl = URL.createObjectURL(blob);
-  blobUrlCache.set(subId, blobUrl);
+  blobUrlCache.set(cacheKey, blobUrl);
   return blobUrl;
 }

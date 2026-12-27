@@ -1,0 +1,98 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner() {
+      return isEmailVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'g.ishaq2007@gmail.com';
+    }
+
+    // Strictly bijective email-to-doc-ID encoding (matches staffEmailKey() in firestore.rules & src/lib/staffConfig.ts)
+    function staffEmailKey(email) {
+      return email.lower()
+        .replace('_', '_u_')
+        .replace('-', '_d_')
+        .replace('\\.', '_p_')
+        .replace('\\+', '_k_')
+        .replace('@', '_a_');
+    }
+
+    function staffDoc(email) {
+      return firestore.get(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/staff/$(staffEmailKey(email)));
+    }
+
+    function hasPerm(perm) {
+      return isOwner() || (
+        isEmailVerified()
+        && request.auth.token.email is string
+        && firestore.exists(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/staff/$(staffEmailKey(request.auth.token.email)))
+        && staffDoc(request.auth.token.email).data.status == 'active'
+        && staffDoc(request.auth.token.email).data.email == request.auth.token.email.lower()
+        && perm in staffDoc(request.auth.token.email).data.permissions
+        && staffDoc(request.auth.token.email).data.permissions[perm] == true
+      );
+    }
+
+    function isActiveStudentOwner(studentId) {
+      return isSignedIn()
+        && firestore.exists(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/students/$(studentId))
+        && firestore.get(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/students/$(studentId)).data.status == 'active'
+        && firestore.get(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/students/$(studentId)).data.authUid == request.auth.uid;
+    }
+
+    function matchesStudentAssignment(studentId, assignmentId) {
+      let student = firestore.get(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/students/$(studentId)).data;
+      let assignment = firestore.get(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/assignments/$(assignmentId)).data;
+      return firestore.exists(/databases/ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba/documents/assignments/$(assignmentId))
+        && (!('status' in assignment) || assignment.status == 'active')
+        && (assignment.batchId == 'ALL' || assignment.batchId == student.batchId)
+        && (assignment.courseId == 'ALL' || assignment.courseId == student.courseId);
+    }
+
+    function isAllowedFileType() {
+      return request.resource.contentType in [
+        'image/jpeg',
+        'image/png',
+        'application/pdf'
+      ];
+    }
+
+    // Student Assignment Submissions: JPG, JPEG, PNG, PDF up to 8 MB
+    match /assignment-submissions/{studentId}/{assignmentId}/{fileName} {
+      allow read: if hasPerm('manageAssignments') || isActiveStudentOwner(studentId);
+      allow create, update: if isActiveStudentOwner(studentId)
+        && matchesStudentAssignment(studentId, assignmentId)
+        && isAllowedFileType()
+        && request.resource.size > 0
+        && request.resource.size <= 8 * 1024 * 1024;
+      allow delete: if isOwner();
+    }
+
+    // Student Payment Proofs: JPG, JPEG, PNG, PDF up to 5 MB
+    match /payment-proofs/{studentId}/{paymentId}/{fileName} {
+      allow read: if hasPerm('viewFees')
+        || hasPerm('approvePayments')
+        || hasPerm('manageFees')
+        || isActiveStudentOwner(studentId);
+      allow create: if isActiveStudentOwner(studentId)
+        && isAllowedFileType()
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024;
+      allow update, delete: if isOwner();
+    }
+  }
+}

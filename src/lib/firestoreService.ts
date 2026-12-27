@@ -499,6 +499,7 @@ export async function generateMonthlyFeesForStudents(
 }
 
 export async function submitManualPaymentProof(params: {
+  paymentId?: string;
   fee: FeeRecord;
   student: Student;
   authUid: string;
@@ -508,6 +509,9 @@ export async function submitManualPaymentProof(params: {
   paymentDate: string;
   screenshotUrl: string;
   screenshotName: string;
+  screenshotMimeType?: string;
+  screenshotSize?: number;
+  screenshotStoragePath?: string;
 }): Promise<void> {
   const txKey = normalizeTxKey(params.transactionId);
   if (txKey.length < 4) {
@@ -531,7 +535,7 @@ export async function submitManualPaymentProof(params: {
     }
   }
 
-  const paymentId = generateDocId('pay');
+  const paymentId = params.paymentId || generateDocId('pay');
 
   try {
     const batch = writeBatch(db);
@@ -561,6 +565,11 @@ export async function submitManualPaymentProof(params: {
       paymentDate: params.paymentDate,
       screenshotUrl: params.screenshotUrl,
       screenshotName: params.screenshotName.slice(0, 180),
+      ...(params.screenshotMimeType ? { screenshotMimeType: params.screenshotMimeType.slice(0, 80) } : {}),
+      ...(typeof params.screenshotSize === 'number' && params.screenshotSize > 0
+        ? { screenshotSize: Math.round(params.screenshotSize) }
+        : {}),
+      ...(params.screenshotStoragePath ? { screenshotStoragePath: params.screenshotStoragePath.slice(0, 300) } : {}),
       status: 'under_review',
       rejectionReason: '',
       reviewedBy: '',

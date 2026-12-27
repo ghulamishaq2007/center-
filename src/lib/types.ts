@@ -196,6 +196,9 @@ export interface Payment {
   paymentDate: string;
   screenshotUrl: string;
   screenshotName: string;
+  screenshotMimeType?: string;
+  screenshotSize?: number;
+  screenshotStoragePath?: string;
   status: PaymentStatus;
   rejectionReason: string;
   reviewedBy: string;

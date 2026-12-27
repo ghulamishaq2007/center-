@@ -1,6 +1,7 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getDownloadURL, getStorage, ref, uploadBytesResumable } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const app: FirebaseApp = getApps().length
@@ -14,6 +15,7 @@ export const secondaryApp: FirebaseApp =
 
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+export const storage = getStorage(app);
 export const secondaryAuth = getAuth(secondaryApp);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -78,6 +80,203 @@ export async function testConnection(): Promise<void> {
       console.error('Please check your Firebase configuration.');
     }
   }
+}
+
+export interface FirebaseUploadResult {
+  url: string;
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'application/pdf';
+  fileType: 'image' | 'pdf';
+  size: number;
+  storagePath: string;
+}
+
+let cachedStorageAvailable: boolean | null = null;
+let cachedStorageCheckedAt = 0;
+
+/**
+ * Checks whether the configured Firebase Storage bucket actually exists (not 404).
+ * When Firebase Storage has not been enabled yet in Firebase Console, the bucket
+ * endpoint returns HTTP 404 with Access-Control-Allow-Origin: *.
+ */
+export async function isFirebaseStorageAvailable(): Promise<boolean> {
+  if (cachedStorageAvailable === true) return true;
+  if (cachedStorageAvailable === false && Date.now() - cachedStorageCheckedAt < 30_000) {
+    return false;
+  }
+  const bucket = firebaseConfig.storageBucket || `${firebaseConfig.projectId}.firebasestorage.app`;
+  if (!bucket) {
+    cachedStorageAvailable = false;
+    cachedStorageCheckedAt = Date.now();
+    return false;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    const res = await fetch(`https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    window.clearTimeout(timer);
+    // 404 means the Storage bucket does not exist / Storage is not enabled.
+    // 200, 401, or 403 means the bucket exists and Firebase Storage is active.
+    cachedStorageAvailable = res.status !== 404;
+    cachedStorageCheckedAt = Date.now();
+    return cachedStorageAvailable;
+  } catch {
+    // If probe fails due to network/CORS, assume unavailable rather than hanging
+    return false;
+  }
+}
+
+function normalizeAllowedUploadMime(file: File): 'image/jpeg' | 'image/png' | 'application/pdf' | null {
+  const mime = (file.type || '').toLowerCase();
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  if (mime === 'image/jpeg' || mime === 'image/jpg' || ext === 'jpg' || ext === 'jpeg') {
+    return 'image/jpeg';
+  }
+  if (mime === 'image/png' || ext === 'png') {
+    return 'image/png';
+  }
+  if (mime === 'application/pdf' || ext === 'pdf') {
+    return 'application/pdf';
+  }
+  return null;
+}
+
+function sanitizeStorageSegment(raw: string, fallback: string): string {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9._\-]/g, '_').slice(0, 100);
+  return cleaned || fallback;
+}
+
+function translateStorageError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  const message = err instanceof Error ? err.message : String(err || '');
+  const bucket = firebaseConfig.storageBucket || `${firebaseConfig.projectId}.firebasestorage.app`;
+
+  switch (code) {
+    case 'storage/unauthenticated':
+      return 'Please sign in again before uploading your file.';
+    case 'storage/unauthorized':
+      return 'Upload permission denied by Firebase Storage Rules. Ensure your student account is active, this assignment belongs to your batch, and storage.rules is published in Firebase Console.';
+    case 'storage/bucket-not-found':
+    case 'storage/project-not-found':
+      return `Firebase Storage is not enabled yet for project "${firebaseConfig.projectId}" (bucket "${bucket}" not found). Open Firebase Console → Storage → Get started, then publish storage.rules.`;
+    case 'storage/retry-limit-exceeded':
+      return `Could not reach Firebase Storage bucket "${bucket}". If Storage has not been enabled yet in Firebase Console (project "${firebaseConfig.projectId}"), click Get started under Storage and publish storage.rules, then try again.`;
+    case 'storage/quota-exceeded':
+      return 'Firebase Storage quota has been exceeded. Please contact the institute administrator.';
+    case 'storage/canceled':
+      return 'Upload was canceled before finishing. Please try again.';
+    case 'storage/invalid-argument':
+      return 'The selected file could not be uploaded. Please choose a valid JPG, JPEG, PNG, or PDF file.';
+    default:
+      if (message.includes('404') || message.toLowerCase().includes('not found') || code === 'storage/unknown') {
+        return `Firebase Storage bucket "${bucket}" is unavailable (HTTP 404). Enable Firebase Storage in Firebase Console for project "${firebaseConfig.projectId}" and publish storage.rules.`;
+      }
+      return message || 'Failed to upload file to Firebase Storage. Please try again.';
+  }
+}
+
+export async function uploadToFirebaseStorage(params: {
+  file: File;
+  folder: 'assignment-submissions' | 'payment-proofs';
+  studentId: string;
+  recordId: string;
+  maxBytes: number;
+  onProgress?: (percent: number) => void;
+}): Promise<FirebaseUploadResult> {
+  const { file, folder, studentId, recordId, maxBytes, onProgress } = params;
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in before uploading files.');
+  }
+  if (!file || file.size === 0) {
+    throw new Error('The selected file appears to be empty. Please choose another file.');
+  }
+  const mimeType = normalizeAllowedUploadMime(file);
+  if (!mimeType) {
+    throw new Error('Only JPG, JPEG, PNG, and PDF files are allowed.');
+  }
+  if (file.size > maxBytes) {
+    const maxMb = Math.round(maxBytes / (1024 * 1024));
+    throw new Error(`File size must be ${maxMb} MB or smaller.`);
+  }
+
+  // Ensure a fresh auth token is attached to Storage requests
+  try {
+    await user.getIdToken();
+  } catch {
+    throw new Error('Your login session expired. Please sign in again and retry.');
+  }
+
+  const safeStudentId = sanitizeStorageSegment(studentId, 'student');
+  const safeRecordId = sanitizeStorageSegment(recordId, 'record');
+  const safeOriginal = sanitizeStorageSegment(file.name, mimeType === 'application/pdf' ? 'file.pdf' : 'image.jpg');
+  const storagePath = `${folder}/${safeStudentId}/${safeRecordId}/${Date.now()}_${safeOriginal}`;
+  const storageRef = ref(storage, storagePath);
+
+  onProgress?.(0);
+
+  await new Promise<void>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, file, {
+      contentType: mimeType,
+      customMetadata: {
+        authUid: user.uid,
+        studentId: safeStudentId,
+        recordId: safeRecordId,
+      },
+    });
+
+    // Guard against prolonged retry loops when a Storage bucket is missing / unprovisioned
+    const timeoutId = window.setTimeout(() => {
+      try {
+        task.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      reject(
+        new Error(
+          `Upload timed out connecting to Firebase Storage bucket "${firebaseConfig.storageBucket}". Please confirm Firebase Storage is enabled in Firebase Console for project "${firebaseConfig.projectId}" and storage.rules is published.`
+        )
+      );
+    }, 25000);
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0) {
+          const pct = Math.min(99, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+          onProgress?.(pct);
+        }
+      },
+      (err) => {
+        window.clearTimeout(timeoutId);
+        reject(new Error(translateStorageError(err)));
+      },
+      () => {
+        window.clearTimeout(timeoutId);
+        resolve();
+      }
+    );
+  });
+
+  let downloadUrl: string;
+  try {
+    downloadUrl = await getDownloadURL(storageRef);
+  } catch (err) {
+    throw new Error(translateStorageError(err));
+  }
+  onProgress?.(100);
+
+  return {
+    url: downloadUrl,
+    name: file.name.slice(0, 180),
+    mimeType,
+    fileType: mimeType === 'application/pdf' ? 'pdf' : 'image',
+    size: file.size,
+    storagePath,
+  };
 }
 
 export class UploadUnavailableHtmlError extends Error {
