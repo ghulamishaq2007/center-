@@ -14,7 +14,7 @@ import {
 } from '../lib/utils';
 
 export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute) => void }) {
-  const { signInStudentWithCnic, signInStudentWithGoogle } = useAuth();
+  const { signInStudentWithCnic, signInStudentWithGoogle, authError, clearAuthError } = useAuth();
   const [cnic, setCnic] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -32,6 +32,7 @@ export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute)
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    clearAuthError();
     setSubmitting(true);
     const res = await signInStudentWithCnic(cnic, password);
     setSubmitting(false);
@@ -201,9 +202,9 @@ export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute)
                 </div>
               </div>
 
-              {error && (
+              {(error || authError) && (
                 <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
-                  {error}
+                  {error || authError}
                 </div>
               )}
 

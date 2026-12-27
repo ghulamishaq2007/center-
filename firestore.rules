@@ -113,6 +113,13 @@ service cloud.firestore {
       );
     }
 
+    function isActiveStudentById(studentId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/students/$(studentId))
+        && get(/databases/$(database)/documents/students/$(studentId)).data.status == 'active'
+        && get(/databases/$(database)/documents/students/$(studentId)).data.authUid == request.auth.uid;
+    }
+
     // ---------- Entity Validation Blueprints ----------
     function isValidAdminUser(d) {
       return d.keys().hasAll(['email', 'name', 'role', 'createdAt'])
@@ -181,6 +188,21 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
+    function isValidBatch(d) {
+      return d.keys().hasAll(['name', 'courseId', 'courseName', 'timing', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['name', 'courseId', 'courseName', 'timing', 'days', 'instructor', 'startDate', 'status', 'createdAt', 'updatedAt'])
+        && isStr(d.name, 2, 120)
+        && isValidId(d.courseId)
+        && isStr(d.courseName, 2, 120)
+        && isStr(d.timing, 2, 100)
+        && isOptStr(d, 'days', 80)
+        && isOptStr(d, 'instructor', 120)
+        && isOptStr(d, 'startDate', 20)
+        && d.status in ['active', 'completed', 'archived']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
     function isValidAdmission(d) {
       return d.keys().hasAll([
           'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
@@ -202,24 +224,9 @@ service cloud.firestore {
         && isNum(d.courseFee, 0, 500000)
         && isStr(d.education, 2, 120)
         && isOptStr(d, 'address', 300)
-        && d.status in ['pending', 'contacted', 'approved', 'rejected']
+        && d.status in ['pending', 'contacted', 'approved', 'rejected', 'archived']
         && isOptStr(d, 'adminNote', 500)
         && isOptStr(d, 'convertedStudentId', 32)
-        && d.createdAt is timestamp
-        && d.updatedAt is timestamp;
-    }
-
-    function isValidBatch(d) {
-      return d.keys().hasAll(['name', 'courseId', 'courseName', 'timing', 'status', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['name', 'courseId', 'courseName', 'timing', 'days', 'instructor', 'startDate', 'status', 'createdAt', 'updatedAt'])
-        && isStr(d.name, 2, 120)
-        && isValidId(d.courseId)
-        && isStr(d.courseName, 2, 120)
-        && isStr(d.timing, 2, 100)
-        && isOptStr(d, 'days', 80)
-        && isOptStr(d, 'instructor', 120)
-        && isOptStr(d, 'startDate', 20)
-        && d.status in ['active', 'completed']
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -235,7 +242,8 @@ service cloud.firestore {
           'studentId', 'authUid', 'fullName', 'fatherName', 'cnic', 'cnicDigits',
           'loginEmail', 'phone', 'courseId', 'courseName', 'batchId', 'batchName',
           'classTiming', 'admissionDate', 'monthlyFee', 'discount', 'scholarshipNote',
-          'netMonthlyFee', 'photoUrl', 'status', 'createdAt', 'updatedAt'
+          'netMonthlyFee', 'photoUrl', 'status', 'deactivatedReason', 'deactivatedAt',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(d.studentId) && d.studentId.size() <= 32
         && isStr(d.authUid, 0, 128)
@@ -257,6 +265,8 @@ service cloud.firestore {
         && isNum(d.netMonthlyFee, 0, 500000)
         && (!( 'photoUrl' in d ) || isSafeUrl(d.photoUrl, 300))
         && d.status in ['active', 'inactive']
+        && isOptStr(d, 'deactivatedReason', 240)
+        && (!('deactivatedAt' in d) || d.deactivatedAt is timestamp || d.deactivatedAt == null)
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -280,7 +290,7 @@ service cloud.firestore {
 
     function isValidAssignment(d) {
       return d.keys().hasAll(['title', 'description', 'courseId', 'courseName', 'batchId', 'batchName', 'dueDate', 'maxMarks', 'createdBy', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['title', 'description', 'courseId', 'courseName', 'batchId', 'batchName', 'dueDate', 'maxMarks', 'attachmentUrl', 'attachmentName', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['title', 'description', 'courseId', 'courseName', 'batchId', 'batchName', 'dueDate', 'maxMarks', 'attachmentUrl', 'attachmentName', 'status', 'createdBy', 'createdAt', 'updatedAt'])
         && isStr(d.title, 2, 160)
         && isStr(d.description, 2, 2000)
         && isStr(d.courseId, 1, 128)
@@ -291,6 +301,7 @@ service cloud.firestore {
         && isNum(d.maxMarks, 1, 1000)
         && (!( 'attachmentUrl' in d ) || isSafeUrl(d.attachmentUrl, 300))
         && isOptStr(d, 'attachmentName', 180)
+        && (!('status' in d) || d.status in ['active', 'archived'])
         && isStr(d.createdBy, 1, 128)
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -396,13 +407,14 @@ service cloud.firestore {
 
     function isValidNotification(d) {
       return d.keys().hasAll(['studentId', 'authUid', 'title', 'message', 'type', 'read', 'createdBy', 'createdAt'])
-        && d.keys().hasOnly(['studentId', 'authUid', 'title', 'message', 'type', 'read', 'relatedId', 'relatedType', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['studentId', 'authUid', 'title', 'message', 'type', 'read', 'archived', 'relatedId', 'relatedType', 'createdBy', 'createdAt'])
         && isStr(d.studentId, 1, 32)
         && isStr(d.authUid, 1, 128)
         && isStr(d.title, 2, 140)
         && isStr(d.message, 2, 600)
         && d.type in ['payment', 'assignment', 'fee', 'attendance', 'general']
         && d.read is bool
+        && isOptBool(d, 'archived')
         && isOptStr(d, 'relatedId', 128)
         && (!('relatedType' in d) || d.relatedType in ['assignment', 'fee', 'payment', 'general'])
         && isStr(d.createdBy, 1, 128)
@@ -671,10 +683,12 @@ service cloud.firestore {
       allow list: if hasPerm('manageAssignments') || (isSignedIn() && resource.data.authUid == request.auth.uid);
       allow create: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming())
         && incoming().authUid == request.auth.uid
+        && isActiveStudentById(incoming().studentId)
         && incoming().status == 'submitted'
         && !('marks' in incoming())
         && !('feedback' in incoming())
         && exists(/databases/$(database)/documents/assignments/$(incoming().assignmentId))
+        && (!('status' in get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data) || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.status == 'active')
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isValidId(submissionId) && isValidSubmission(incoming())
         && incoming().assignmentId == existing().assignmentId
@@ -686,6 +700,7 @@ service cloud.firestore {
           (
             isSignedIn()
             && existing().authUid == request.auth.uid
+            && isActiveStudentById(existing().studentId)
             && existing().status != 'graded'
             && incoming().status == 'submitted'
             && incoming().diff(existing()).affectedKeys().hasOnly(['fileUrl', 'fileName', 'notes', 'status', 'updatedAt'])
@@ -823,7 +838,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
           )
         );
-      allow delete: if isValidId(notificationId) && isOwner();
+      allow delete: if isValidId(notificationId) && hasPerm('sendNotifications') && existing().type != 'payment';
     }
 
     // 13b. Per-student read receipts for broadcast notifications
@@ -887,8 +902,14 @@ service cloud.firestore {
         && incoming().courseId == existing().courseId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'convertedStudentId', 'updatedAt']);
-      allow delete: if isValidId(admissionId) && isOwner();
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'fatherName', 'whatsappNumber', 'education', 'address', 'status', 'adminNote', 'convertedStudentId', 'updatedAt']);
+      allow delete: if isValidId(admissionId) && (
+        isOwner() ||
+        (
+          hasPerm('editStudents')
+          && (!('convertedStudentId' in existing()) || existing().convertedStudentId == '')
+        )
+      );
     }
   }
 }

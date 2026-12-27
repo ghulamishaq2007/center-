@@ -59,7 +59,7 @@ export interface Batch {
   days?: string;
   instructor?: string;
   startDate?: string;
-  status: 'active' | 'completed';
+  status: 'active' | 'completed' | 'archived';
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -86,6 +86,8 @@ export interface Student {
   netMonthlyFee: number;
   photoUrl?: string;
   status: 'active' | 'inactive';
+  deactivatedReason?: string;
+  deactivatedAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -120,6 +122,7 @@ export interface Assignment {
   maxMarks: number;
   attachmentUrl?: string;
   attachmentName?: string;
+  status?: 'active' | 'archived';
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -206,6 +209,7 @@ export interface NotificationItem {
   message: string;
   type: 'payment' | 'assignment' | 'fee' | 'attendance' | 'general';
   read: boolean;
+  archived?: boolean;
   relatedId?: string;
   relatedType?: 'assignment' | 'fee' | 'payment' | 'general';
   createdBy: string;
@@ -279,7 +283,7 @@ export interface StaffAuditLog {
   createdAt?: unknown;
 }
 
-export type AdmissionStatus = 'pending' | 'contacted' | 'approved' | 'rejected';
+export type AdmissionStatus = 'pending' | 'contacted' | 'approved' | 'rejected' | 'archived';
 
 export interface AdmissionApplication {
   id: string;

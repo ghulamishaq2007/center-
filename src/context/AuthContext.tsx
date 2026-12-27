@@ -256,6 +256,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setAuthReady(true);
         return;
       }
+      if (resolved.role === 'student' && resolved.student?.status === 'inactive') {
+        await signOut(auth);
+        setRole('guest');
+        setStaffRole(null);
+        setStaffProfile(null);
+        setStudent(null);
+        setAuthError(
+          'Your student account has been deactivated by the institute administration. Please contact admissions for assistance.'
+        );
+        setAuthReady(true);
+        return;
+      }
       setRole(resolved.role);
       setStaffRole(resolved.staffRole);
       setStaffProfile(resolved.staffProfile);
@@ -306,6 +318,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
     return () => unsub();
   }, [activeStaffDocId, user]);
+
+  // Real-time student account status watcher — locks out portal immediately if deactivated or deleted
+  const activeStudentDocId = role === 'student' ? student?.id : undefined;
+  useEffect(() => {
+    if (!activeStudentDocId || !user) return;
+    const unsub = onSnapshot(
+      doc(db, 'students', activeStudentDocId),
+      async (snap) => {
+        if (!snap.exists()) {
+          await signOut(auth);
+          setRole('guest');
+          setStudent(null);
+          setAuthError('Your student account is no longer active. Please contact the institute.');
+          return;
+        }
+        const data = snap.data() as Omit<Student, 'id'>;
+        if (data.status === 'inactive') {
+          await signOut(auth);
+          setRole('guest');
+          setStudent(null);
+          setAuthError(
+            'Your student account has been deactivated by the institute administration. Please contact admissions for assistance.'
+          );
+          return;
+        }
+        setStudent({ id: snap.id, ...data });
+      },
+      async () => {
+        await signOut(auth);
+        setRole('guest');
+        setStudent(null);
+      }
+    );
+    return () => unsub();
+  }, [activeStudentDocId, user]);
 
   const isOwner = role === 'admin' && staffRole === 'owner';
 

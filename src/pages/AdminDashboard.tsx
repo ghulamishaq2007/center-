@@ -1,10 +1,13 @@
 import {
+  Archive,
+  ArrowRightLeft,
   Bell,
   BookOpen,
   CalendarCheck,
   CheckCircle2,
   ClipboardList,
   CreditCard,
+  Eye,
   FileBarChart2,
   Layers,
   LayoutDashboard,
@@ -12,12 +15,15 @@ import {
   Menu,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Settings,
   ShieldCheck,
   Trash2,
+  UserCheck,
   UserCog,
   UserPlus,
+  UserX,
   Users,
   X,
 } from 'lucide-react';
@@ -53,6 +59,7 @@ import {
   ReportsSection,
 } from '../components/admin/AdminPaymentsAndReports';
 import { AdmissionsSection } from '../components/admin/AdmissionsSection';
+import { ConfirmActionModal } from '../components/admin/ConfirmActionModal';
 import { StaffManagementSection } from '../components/admin/StaffManagementSection';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -64,7 +71,10 @@ import {
 } from '../lib/firebase';
 import {
   DEFAULT_SETTINGS,
+  deleteAssignmentDoc,
+  deleteBatchDoc,
   deleteCourseDoc,
+  deleteStudentDoc,
   loadInstituteSettings,
   seedStarterCourses,
   updateAdmissionStatus,
@@ -161,9 +171,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const [admissions, setAdmissions] = useState<AdmissionApplication[]>([]);
   const [convertingAdmissionId, setConvertingAdmissionId] = useState<string | null>(null);
 
-  // Student search & edit
+  // Student search, filter & lifecycle modals
   const [studentSearch, setStudentSearch] = useState('');
+  const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [viewingStudent, setViewingStudent] = useState<Student | null>(null);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
+  const [deactivatingStudent, setDeactivatingStudent] = useState<Student | null>(null);
+  const [deactivationReason, setDeactivationReason] = useState('');
+  const [deletingStudent, setDeletingStudent] = useState<Student | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
 
   // Add Student form
   const [newSt, setNewSt] = useState({
@@ -206,8 +222,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     allowCourseChange: false,
   });
 
-  // Batches form
+  const [courseStatusFilter, setCourseStatusFilter] = useState<'active' | 'archived' | 'all'>('active');
+
+  // Batches form & lifecycle
   const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [editingBatch, setEditingBatch] = useState<Batch | null>(null);
+  const [batchStatusFilter, setBatchStatusFilter] = useState<'active' | 'completed' | 'archived' | 'all'>('active');
+  const [deletingBatch, setDeletingBatch] = useState<Batch | null>(null);
+  const [transferSourceBatch, setTransferSourceBatch] = useState<Batch | null>(null);
+  const [transferTargetBatchId, setTransferTargetBatchId] = useState('');
+  const [transferSelectedIds, setTransferSelectedIds] = useState<string[]>([]);
   const [batchForm, setBatchForm] = useState({
     name: '',
     courseId: '',
@@ -215,6 +239,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     days: 'Mon, Tue, Wed, Thu',
     instructor: '',
     startDate: currentDateKey(),
+    status: 'active' as 'active' | 'completed' | 'archived',
   });
 
   // Attendance marker state
@@ -223,8 +248,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const [attDraft, setAttDraft] = useState<Record<string, AttendanceStatus>>({});
   const [attSaving, setAttSaving] = useState(false);
 
-  // Assignments form & grading
+  // Assignments form, lifecycle & grading
   const [asgModalOpen, setAsgModalOpen] = useState(false);
+  const [editingAsg, setEditingAsg] = useState<Assignment | null>(null);
+  const [asgStatusFilter, setAsgStatusFilter] = useState<'active' | 'archived' | 'all'>('active');
+  const [deletingAsg, setDeletingAsg] = useState<Assignment | null>(null);
   const [asgForm, setAsgForm] = useState({
     title: '',
     description: '',
@@ -460,15 +488,55 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
   const filteredStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
-    if (!q) return students;
-    return students.filter(
-      (s) =>
+    return students.filter((s) => {
+      if (studentStatusFilter !== 'all' && s.status !== studentStatusFilter) return false;
+      if (!q) return true;
+      return (
         s.fullName.toLowerCase().includes(q) ||
         s.studentId.toLowerCase().includes(q) ||
         s.cnic.includes(q) ||
         s.courseName.toLowerCase().includes(q)
-    );
-  }, [students, studentSearch]);
+      );
+    });
+  }, [students, studentSearch, studentStatusFilter]);
+
+  const filteredCourses = useMemo(() => {
+    if (courseStatusFilter === 'all') return courses;
+    return courses.filter((c) => c.status === courseStatusFilter);
+  }, [courses, courseStatusFilter]);
+
+  const filteredBatches = useMemo(() => {
+    if (batchStatusFilter === 'all') return batches;
+    return batches.filter((b) => b.status === batchStatusFilter);
+  }, [batches, batchStatusFilter]);
+
+  const filteredAssignments = useMemo(() => {
+    if (asgStatusFilter === 'all') return assignments;
+    return assignments.filter((a) => (a.status || 'active') === asgStatusFilter);
+  }, [assignments, asgStatusFilter]);
+
+  const getStudentLinkedCounts = (s: Student) => ({
+    attendance: attendance.filter((a) => a.studentId === s.studentId).length,
+    fees: fees.filter((f) => f.studentId === s.studentId).length,
+    payments: payments.filter((p) => p.studentId === s.studentId).length,
+    submissions: submissions.filter((sub) => sub.studentId === s.studentId).length,
+  });
+
+  const getCourseLinkedCounts = (c: Course) => ({
+    students: students.filter((s) => s.courseId === c.id).length,
+    batches: batches.filter((b) => b.courseId === c.id).length,
+    assignments: assignments.filter((a) => a.courseId === c.id).length,
+    admissions: admissions.filter((a) => a.courseId === c.id).length,
+  });
+
+  const getBatchLinkedCounts = (b: Batch) => ({
+    students: students.filter((s) => s.batchId === b.id).length,
+    assignments: assignments.filter((a) => a.batchId === b.id).length,
+    attendance: attendance.filter((a) => a.batchId === b.id).length,
+  });
+
+  const getAssignmentSubmissionCount = (a: Assignment) =>
+    submissions.filter((sub) => sub.assignmentId === a.id).length;
 
   const handleAddStudent = async (e: FormEvent) => {
     e.preventDefault();
@@ -665,20 +733,83 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   };
 
-  const toggleStudentStatus = async (s: Student) => {
-    const nextStatus = s.status === 'active' ? 'inactive' : 'active';
-    await updateDoc(doc(db, 'students', s.id), {
-      status: nextStatus,
-      updatedAt: serverTimestamp(),
-    });
-    await logStaffActivity(auditActor, {
-      action: 'student_status_changed',
-      targetType: 'students',
-      targetId: s.id,
-      details: `Marked student ${s.fullName} (${s.studentId}) as ${nextStatus}.`,
-    });
-    showToast(`${s.fullName} marked as ${nextStatus}.`);
-    await loadAll();
+  const handleConfirmDeactivateStudent = async () => {
+    if (!deactivatingStudent) return;
+    setLifecycleBusy(true);
+    try {
+      const reason = deactivationReason.trim().slice(0, 240);
+      await updateDoc(doc(db, 'students', deactivatingStudent.id), {
+        status: 'inactive',
+        deactivatedReason: reason,
+        deactivatedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: 'student_deactivated',
+        targetType: 'students',
+        targetId: deactivatingStudent.id,
+        details: `Deactivated student ${deactivatingStudent.fullName} (${deactivatingStudent.studentId})${reason ? ` — Reason: ${reason}` : ''}.`,
+      });
+      showToast(`${deactivatingStudent.fullName} deactivated. Portal access blocked and history preserved.`);
+      setDeactivatingStudent(null);
+      setDeactivationReason('');
+      await loadAll();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `students/${deactivatingStudent.id}`);
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleReactivateStudent = async (s: Student) => {
+    setLifecycleBusy(true);
+    try {
+      await updateDoc(doc(db, 'students', s.id), {
+        status: 'active',
+        deactivatedReason: '',
+        deactivatedAt: null,
+        updatedAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: 'student_reactivated',
+        targetType: 'students',
+        targetId: s.id,
+        details: `Reactivated student ${s.fullName} (${s.studentId}).`,
+      });
+      showToast(`${s.fullName} reactivated. Student portal access restored.`);
+      await loadAll();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `students/${s.id}`);
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteStudent = async () => {
+    if (!deletingStudent || !isOwner) return;
+    const linked = getStudentLinkedCounts(deletingStudent);
+    if (linked.attendance + linked.fees + linked.payments + linked.submissions > 0) {
+      showToast('Cannot permanently delete a student with historical records. Deactivate instead.');
+      return;
+    }
+    setLifecycleBusy(true);
+    try {
+      await deleteStudentDoc(deletingStudent.id);
+      await logStaffActivity(auditActor, {
+        action: 'student_deleted',
+        targetType: 'students',
+        targetId: deletingStudent.id,
+        details: `Permanently deleted empty student record ${deletingStudent.fullName} (${deletingStudent.studentId}).`,
+      });
+      showToast(`Student record ${deletingStudent.studentId} permanently deleted.`);
+      setDeletingStudent(null);
+      if (viewingStudent?.id === deletingStudent.id) setViewingStudent(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete student record.');
+    } finally {
+      setLifecycleBusy(false);
+    }
   };
 
   const openAddCourseModal = () => {
@@ -824,21 +955,58 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   };
 
+  const handleToggleCourseArchive = async (course: Course) => {
+    const nextStatus = course.status === 'archived' ? 'active' : 'archived';
+    setLifecycleBusy(true);
+    try {
+      await updateDoc(doc(db, 'courses', course.id), {
+        status: nextStatus,
+        ...(nextStatus === 'archived' ? { admissionsOpen: false } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: nextStatus === 'archived' ? 'course_archived' : 'course_restored',
+        targetType: 'courses',
+        targetId: course.id,
+        details: `${nextStatus === 'archived' ? 'Archived' : 'Restored'} course "${course.title}" (${course.code}).`,
+      });
+      showToast(
+        nextStatus === 'archived'
+          ? `Course "${course.title}" archived and hidden from the public website.`
+          : `Course "${course.title}" restored to active catalog.`
+      );
+      setDeletingCourse(null);
+      await loadAll();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `courses/${course.id}`);
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
   const handleConfirmDeleteCourse = async () => {
     if (!deletingCourse) return;
+    const linked = getCourseLinkedCounts(deletingCourse);
+    if (linked.students + linked.batches + linked.assignments + linked.admissions > 0) {
+      showToast('This course has linked historical records. Archive it instead.');
+      return;
+    }
+    setLifecycleBusy(true);
     try {
       await deleteCourseDoc(deletingCourse.id);
       await logStaffActivity(auditActor, {
         action: 'course_deleted',
         targetType: 'courses',
         targetId: deletingCourse.id,
-        details: `Deleted course "${deletingCourse.title}" (${deletingCourse.code}).`,
+        details: `Permanently deleted course "${deletingCourse.title}" (${deletingCourse.code}).`,
       });
       showToast(`Course "${deletingCourse.title}" deleted.`);
       setDeletingCourse(null);
       await loadAll();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not delete course.');
+    } finally {
+      setLifecycleBusy(false);
     }
   };
 
@@ -864,35 +1032,187 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     showToast(`Pre-filled enrollment form for ${app.fullName}. Review and create account.`);
   };
 
-  const handleCreateBatch = async (e: FormEvent) => {
+  const openAddBatchModal = () => {
+    setEditingBatch(null);
+    setBatchForm({
+      name: '',
+      courseId: courses.find((c) => c.status === 'active')?.id || courses[0]?.id || '',
+      timing: '8:00 PM – 9:30 PM PKT',
+      days: 'Mon, Tue, Wed, Thu',
+      instructor: '',
+      startDate: currentDateKey(),
+      status: 'active',
+    });
+    setBatchModalOpen(true);
+  };
+
+  const openEditBatchModal = (b: Batch) => {
+    setEditingBatch(b);
+    setBatchForm({
+      name: b.name,
+      courseId: b.courseId,
+      timing: b.timing,
+      days: b.days || '',
+      instructor: b.instructor || '',
+      startDate: b.startDate || currentDateKey(),
+      status: b.status,
+    });
+    setBatchModalOpen(true);
+  };
+
+  const handleSaveBatch = async (e: FormEvent) => {
     e.preventDefault();
     const course = courses.find((c) => c.id === batchForm.courseId);
     if (!course) {
       showToast('Please select a course first.');
       return;
     }
-    const id = generateDocId('bch');
-    await setDoc(doc(db, 'batches', id), {
-      name: batchForm.name.trim().slice(0, 120),
-      courseId: course.id,
-      courseName: course.title,
-      timing: batchForm.timing.trim().slice(0, 100),
-      days: batchForm.days.trim().slice(0, 80),
-      instructor: batchForm.instructor.trim().slice(0, 120),
-      startDate: batchForm.startDate,
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await logStaffActivity(auditActor, {
-      action: 'batch_created',
-      targetType: 'batches',
-      targetId: id,
-      details: `Created batch "${batchForm.name.trim()}" for ${course.title}.`,
-    });
-    setBatchModalOpen(false);
-    showToast('Batch created.');
-    await loadAll();
+    setLifecycleBusy(true);
+    try {
+      const payload = {
+        name: batchForm.name.trim().slice(0, 120),
+        courseId: course.id,
+        courseName: course.title,
+        timing: batchForm.timing.trim().slice(0, 100),
+        days: batchForm.days.trim().slice(0, 80),
+        instructor: batchForm.instructor.trim().slice(0, 120),
+        startDate: batchForm.startDate,
+        status: batchForm.status,
+      };
+      if (editingBatch) {
+        await updateDoc(doc(db, 'batches', editingBatch.id), {
+          ...payload,
+          updatedAt: serverTimestamp(),
+        });
+        await logStaffActivity(auditActor, {
+          action: 'batch_updated',
+          targetType: 'batches',
+          targetId: editingBatch.id,
+          details: `Updated batch "${payload.name}" (${course.title}, status: ${payload.status}).`,
+        });
+        showToast('Batch updated.');
+      } else {
+        const id = generateDocId('bch');
+        await setDoc(doc(db, 'batches', id), {
+          ...payload,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await logStaffActivity(auditActor, {
+          action: 'batch_created',
+          targetType: 'batches',
+          targetId: id,
+          details: `Created batch "${payload.name}" for ${course.title}.`,
+        });
+        showToast('Batch created.');
+      }
+      setBatchModalOpen(false);
+      setEditingBatch(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save batch.');
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleSetBatchStatus = async (b: Batch, nextStatus: 'active' | 'archived' | 'completed') => {
+    setLifecycleBusy(true);
+    try {
+      await updateDoc(doc(db, 'batches', b.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: nextStatus === 'archived' ? 'batch_archived' : 'batch_restored',
+        targetType: 'batches',
+        targetId: b.id,
+        details: `Changed batch "${b.name}" status to ${nextStatus}.`,
+      });
+      showToast(
+        nextStatus === 'archived'
+          ? `Batch "${b.name}" archived. Student and attendance records preserved.`
+          : `Batch "${b.name}" set to ${nextStatus}.`
+      );
+      setDeletingBatch(null);
+      await loadAll();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `batches/${b.id}`);
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const openTransferBatchModal = (sourceBatch: Batch) => {
+    const enrolled = students.filter((s) => s.batchId === sourceBatch.id).map((s) => s.id);
+    const defaultTarget = batches.find((b) => b.id !== sourceBatch.id && b.status === 'active')?.id || '';
+    setTransferSourceBatch(sourceBatch);
+    setTransferSelectedIds(enrolled);
+    setTransferTargetBatchId(defaultTarget);
+  };
+
+  const handleTransferBatchStudents = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!transferSourceBatch || !transferTargetBatchId || transferSelectedIds.length === 0) return;
+    const targetBatch = batches.find((b) => b.id === transferTargetBatchId);
+    if (!targetBatch) return;
+    setLifecycleBusy(true);
+    try {
+      const toMove = students.filter((s) => transferSelectedIds.includes(s.id));
+      const chunkSize = 400;
+      for (let i = 0; i < toMove.length; i += chunkSize) {
+        const wb = writeBatch(db);
+        toMove.slice(i, i + chunkSize).forEach((s) => {
+          wb.update(doc(db, 'students', s.id), {
+            batchId: targetBatch.id,
+            batchName: targetBatch.name,
+            classTiming: targetBatch.timing,
+            updatedAt: serverTimestamp(),
+          });
+        });
+        await wb.commit();
+      }
+      await logStaffActivity(auditActor, {
+        action: 'batch_students_transferred',
+        targetType: 'batches',
+        targetId: transferSourceBatch.id,
+        details: `Transferred ${toMove.length} student(s) from "${transferSourceBatch.name}" to "${targetBatch.name}".`,
+      });
+      showToast(`Transferred ${toMove.length} student(s) to ${targetBatch.name}.`);
+      setTransferSourceBatch(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to transfer students.');
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteBatch = async () => {
+    if (!deletingBatch) return;
+    const linked = getBatchLinkedCounts(deletingBatch);
+    if (linked.students + linked.assignments + linked.attendance > 0) {
+      showToast('Batch has linked records. Transfer students or archive the batch instead.');
+      return;
+    }
+    setLifecycleBusy(true);
+    try {
+      await deleteBatchDoc(deletingBatch.id);
+      await logStaffActivity(auditActor, {
+        action: 'batch_deleted',
+        targetType: 'batches',
+        targetId: deletingBatch.id,
+        details: `Permanently deleted empty batch "${deletingBatch.name}".`,
+      });
+      showToast(`Batch "${deletingBatch.name}" deleted.`);
+      setDeletingBatch(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete batch.');
+    } finally {
+      setLifecycleBusy(false);
+    }
   };
 
   const handleSaveAttendance = async () => {
@@ -953,13 +1273,41 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   };
 
-  const handleCreateAssignment = async (e: FormEvent) => {
+  const openAddAsgModal = () => {
+    setEditingAsg(null);
+    setAsgFile(null);
+    setAsgForm({
+      title: '',
+      description: '',
+      courseId: 'ALL',
+      batchId: 'ALL',
+      dueDate: currentDateKey(),
+      maxMarks: '100',
+    });
+    setAsgModalOpen(true);
+  };
+
+  const openEditAsgModal = (a: Assignment) => {
+    setEditingAsg(a);
+    setAsgFile(null);
+    setAsgForm({
+      title: a.title,
+      description: a.description,
+      courseId: a.courseId,
+      batchId: a.batchId,
+      dueDate: a.dueDate,
+      maxMarks: String(a.maxMarks),
+    });
+    setAsgModalOpen(true);
+  };
+
+  const handleSaveAssignment = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) return;
     setAsgBusy(true);
     try {
-      let attachmentUrl = '';
-      let attachmentName = '';
+      let attachmentUrl = editingAsg?.attachmentUrl || '';
+      let attachmentName = editingAsg?.attachmentName || '';
       if (asgFile) {
         const up = await uploadFileSecurely(asgFile, 'assignment');
         attachmentUrl = up.url;
@@ -970,8 +1318,36 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       const targetCourseId = crs?.id || 'ALL';
       const targetBatchId = bch?.id || 'ALL';
       const cleanTitle = asgForm.title.trim().slice(0, 160);
-      const id = generateDocId('asg');
 
+      if (editingAsg) {
+        await updateDoc(doc(db, 'assignments', editingAsg.id), {
+          title: cleanTitle,
+          description: asgForm.description.trim().slice(0, 2000),
+          courseId: targetCourseId,
+          courseName: crs?.title || 'All Courses',
+          batchId: targetBatchId,
+          batchName: bch?.name || 'All Batches',
+          dueDate: asgForm.dueDate,
+          maxMarks: Math.max(1, Math.round(Number(asgForm.maxMarks) || 100)),
+          attachmentUrl,
+          attachmentName,
+          updatedAt: serverTimestamp(),
+        });
+        await logStaffActivity(auditActor, {
+          action: 'assignment_updated',
+          targetType: 'assignments',
+          targetId: editingAsg.id,
+          details: `Updated assignment "${cleanTitle}" (${bch?.name || 'All Batches'}).`,
+        });
+        setAsgModalOpen(false);
+        setEditingAsg(null);
+        setAsgFile(null);
+        showToast('Assignment updated.');
+        await loadAll();
+        return;
+      }
+
+      const id = generateDocId('asg');
       const matchingStudents = students.filter(
         (s) =>
           s.status === 'active' &&
@@ -992,6 +1368,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         maxMarks: Math.max(1, Math.round(Number(asgForm.maxMarks) || 100)),
         attachmentUrl,
         attachmentName,
+        status: 'active',
         createdBy: user.uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1032,9 +1409,63 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       );
       await loadAll();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to publish assignment.');
+      showToast(err instanceof Error ? err.message : 'Unable to save assignment.');
     } finally {
       setAsgBusy(false);
+    }
+  };
+
+  const handleToggleAsgArchive = async (a: Assignment) => {
+    const isArchived = (a.status || 'active') === 'archived';
+    const nextStatus = isArchived ? 'active' : 'archived';
+    setLifecycleBusy(true);
+    try {
+      await updateDoc(doc(db, 'assignments', a.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: nextStatus === 'archived' ? 'assignment_archived' : 'assignment_restored',
+        targetType: 'assignments',
+        targetId: a.id,
+        details: `${nextStatus === 'archived' ? 'Archived' : 'Restored'} assignment "${a.title}".`,
+      });
+      showToast(
+        nextStatus === 'archived'
+          ? `Assignment "${a.title}" archived. Submissions and marks preserved.`
+          : `Assignment "${a.title}" restored.`
+      );
+      setDeletingAsg(null);
+      await loadAll();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `assignments/${a.id}`);
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteAssignment = async () => {
+    if (!deletingAsg) return;
+    if (getAssignmentSubmissionCount(deletingAsg) > 0) {
+      showToast('This assignment has student submissions. Archive it instead to preserve grades.');
+      return;
+    }
+    setLifecycleBusy(true);
+    try {
+      await deleteAssignmentDoc(deletingAsg.id);
+      await logStaffActivity(auditActor, {
+        action: 'assignment_deleted',
+        targetType: 'assignments',
+        targetId: deletingAsg.id,
+        details: `Permanently deleted assignment "${deletingAsg.title}".`,
+      });
+      showToast(`Assignment "${deletingAsg.title}" deleted.`);
+      setDeletingAsg(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete assignment.');
+    } finally {
+      setLifecycleBusy(false);
     }
   };
 
@@ -1354,22 +1785,44 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 2. STUDENT MANAGEMENT */}
               {section === 'students' && canSeeStudents && (
                 <div className="space-y-4 animate-fade-up">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="relative max-w-sm w-full">
-                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={studentSearch}
-                        onChange={(e) => setStudentSearch(e.target.value)}
-                        placeholder="Search name, Student ID, CNIC, course..."
-                        className="w-full pl-9 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                      />
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-3 flex-1">
+                      <div className="relative max-w-sm w-full">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={studentSearch}
+                          onChange={(e) => setStudentSearch(e.target.value)}
+                          placeholder="Search name, Student ID, CNIC, course..."
+                          className="w-full pl-9 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                        />
+                      </div>
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-medium">
+                        {(['all', 'active', 'inactive'] as const).map((tab) => (
+                          <button
+                            key={tab}
+                            type="button"
+                            onClick={() => setStudentStatusFilter(tab)}
+                            className={`px-3 py-1.5 rounded-md capitalize transition-colors ${
+                              studentStatusFilter === tab
+                                ? 'bg-[#0B192C] text-white'
+                                : 'text-slate-600 hover:bg-slate-50'
+                            }`}
+                          >
+                            {tab === 'all'
+                              ? `All (${students.length})`
+                              : tab === 'active'
+                              ? `Active (${students.filter((s) => s.status === 'active').length})`
+                              : `Inactive (${students.filter((s) => s.status === 'inactive').length})`}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                     {canAddStudents && (
                       <button
                         type="button"
                         onClick={() => setSection('add-student')}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg shrink-0"
                       >
                         <Plus className="w-4 h-4" />
                         Add Student
@@ -1443,27 +1896,66 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                                     {s.status === 'active' ? 'Active' : 'Inactive'}
                                   </span>
                                 </td>
-                                <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
-                                  {canEditStudents ? (
-                                    <>
+                                <td className="px-4 py-3 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setViewingStudent(s)}
+                                      title="View student profile"
+                                      className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-blue-50 rounded-lg"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                    </button>
+                                    {canEditStudents && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingStudent({ ...s })}
+                                          title="Edit student"
+                                          className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-slate-50 rounded-lg"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                        {s.status === 'active' ? (
+                                          <button
+                                            type="button"
+                                            disabled={lifecycleBusy}
+                                            onClick={() => {
+                                              setDeactivatingStudent(s);
+                                              setDeactivationReason('');
+                                            }}
+                                            title="Deactivate student"
+                                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg"
+                                          >
+                                            <UserX className="w-3.5 h-3.5" />
+                                            Deactivate
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            disabled={lifecycleBusy}
+                                            onClick={() => void handleReactivateStudent(s)}
+                                            title="Reactivate student"
+                                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg"
+                                          >
+                                            <UserCheck className="w-3.5 h-3.5" />
+                                            Reactivate
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                    {isOwner && (
                                       <button
                                         type="button"
-                                        onClick={() => setEditingStudent({ ...s })}
-                                        className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                                        disabled={lifecycleBusy}
+                                        onClick={() => setDeletingStudent(s)}
+                                        title="Delete student record (Owner only)"
+                                        className="p-1.5 text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
                                       >
-                                        Edit
+                                        <Trash2 className="w-3.5 h-3.5" />
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleStudentStatus(s)}
-                                        className="text-xs font-medium text-slate-600 hover:text-red-700"
-                                      >
-                                        {s.status === 'active' ? 'Deactivate' : 'Activate'}
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <span className="text-xs text-slate-400">View only</span>
-                                  )}
+                                    )}
+                                  </div>
                                 </td>
                               </tr>
                             ))}
@@ -1482,6 +1974,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   courses={courses}
                   canManage={canAddStudents || canEditStudents}
                   canAddStudents={canAddStudents}
+                  canDelete={canEditStudents || isOwner}
+                  isOwner={isOwner}
                   actor={auditActor}
                   onRefresh={loadAll}
                   onToast={showToast}
@@ -1699,9 +2193,26 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {section === 'courses' && canManageBatches && (
                 <div className="space-y-4 animate-fade-up">
                   <div className="flex flex-wrap justify-between items-center gap-3">
-                    <p className="text-sm text-slate-600">
-                      All active courses sync live to the public website with Enroll Now forms.
-                    </p>
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-medium">
+                      {(['active', 'archived', 'all'] as const).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setCourseStatusFilter(tab)}
+                          className={`px-3 py-1.5 rounded-md capitalize transition-colors ${
+                            courseStatusFilter === tab
+                              ? 'bg-[#0B192C] text-white'
+                              : 'text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {tab === 'all'
+                            ? `All (${courses.length})`
+                            : tab === 'active'
+                            ? `Active (${courses.filter((c) => c.status === 'active').length})`
+                            : `Archived (${courses.filter((c) => c.status === 'archived').length})`}
+                        </button>
+                      ))}
+                    </div>
                     <div className="flex gap-2">
                       {courses.length === 0 && (
                         <button
@@ -1722,35 +2233,39 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       </button>
                     </div>
                   </div>
-                  {courses.length === 0 ? (
+                  {filteredCourses.length === 0 ? (
                     <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
                       <p className="text-sm text-slate-500">
-                        No courses found. Add a course or load starter courses to publish them on the homepage.
+                        {courseStatusFilter === 'archived'
+                          ? 'No archived courses.'
+                          : 'No active courses found. Add a course or load starter courses to publish them on the homepage.'}
                       </p>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {courses.map((c) => {
+                      {filteredCourses.map((c) => {
                         const isOpen = c.admissionsOpen !== false;
+                        const isArchived = c.status === 'archived';
+                        const linked = getCourseLinkedCounts(c);
                         const imgSrc = isValidHttpOrUploadUrl(c.imageUrl) ? c.imageUrl : COURSE_IMAGES.web;
                         return (
-                          <div key={c.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+                          <div key={c.id} className={`bg-white border rounded-xl overflow-hidden flex flex-col ${isArchived ? 'border-slate-300 opacity-90' : 'border-slate-200'}`}>
                             <div className="relative h-36 bg-slate-100">
                               <img src={imgSrc} alt={c.title} className="w-full h-full object-cover" />
                               <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
-                                {c.status === 'archived' && (
+                                {isArchived && (
                                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-white">
-                                    Hidden
+                                    Archived
                                   </span>
                                 )}
                                 <span
                                   className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
-                                    isOpen
+                                    isOpen && !isArchived
                                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                                       : 'bg-slate-900/85 text-white border-slate-700'
                                   }`}
                                 >
-                                  {isOpen ? 'Admissions Open' : 'Closed'}
+                                  {isOpen && !isArchived ? 'Admissions Open' : 'Closed'}
                                 </span>
                               </div>
                             </div>
@@ -1758,25 +2273,49 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                               <p className="text-xs font-mono text-[#1D4ED8]">{c.code} · {c.duration}</p>
                               <h3 className="mt-1 font-display text-base font-bold text-[#0B192C]">{c.title}</h3>
                               <p className="mt-2 text-sm text-slate-600 line-clamp-3 flex-1">{c.description}</p>
-                              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                                <span>{linked.students} student(s) · {linked.batches} batch(es)</span>
+                                {c.allowCourseChange && <span>Course editable</span>}
+                              </div>
+                              <div className="mt-2 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                                 <span className="font-mono text-sm font-semibold text-[#0B192C]">
                                   {formatPKR(c.defaultFee)}/mo
                                 </span>
-                                {c.allowCourseChange && (
-                                  <span className="text-[11px] text-slate-500">Course editable</span>
-                                )}
                               </div>
-                              <div className="mt-3 flex items-center gap-2">
+                              <div className="mt-3 flex items-center gap-1.5">
+                                {!isArchived && (
+                                  <button
+                                    type="button"
+                                    disabled={lifecycleBusy}
+                                    onClick={() => handleToggleCourseAdmissions(c)}
+                                    className={`flex-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border ${
+                                      isOpen
+                                        ? 'text-amber-800 bg-amber-50 hover:bg-amber-100 border-amber-200'
+                                        : 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                    }`}
+                                  >
+                                    {isOpen ? 'Close Admissions' : 'Reopen Admissions'}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  onClick={() => handleToggleCourseAdmissions(c)}
-                                  className={`flex-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border ${
-                                    isOpen
-                                      ? 'text-amber-800 bg-amber-50 hover:bg-amber-100 border-amber-200'
-                                      : 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                  disabled={lifecycleBusy}
+                                  onClick={() => void handleToggleCourseArchive(c)}
+                                  className={`${isArchived ? 'flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-semibold' : 'p-1.5'} border rounded-lg ${
+                                    isArchived
+                                      ? 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                      : 'text-slate-600 hover:text-amber-700 border-slate-200 hover:bg-amber-50'
                                   }`}
+                                  title={isArchived ? 'Restore course' : 'Archive course'}
                                 >
-                                  {isOpen ? 'Close Admissions' : 'Open Admissions'}
+                                  {isArchived ? (
+                                    <>
+                                      <RotateCcw className="w-3.5 h-3.5" />
+                                      Restore Course
+                                    </>
+                                  ) : (
+                                    <Archive className="w-4 h-4" />
+                                  )}
                                 </button>
                                 <button
                                   type="button"
@@ -1789,7 +2328,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                                 <button
                                   type="button"
                                   onClick={() => setDeletingCourse(c)}
-                                  className="p-1.5 text-slate-600 hover:text-red-700 border border-slate-200 hover:bg-red-50 rounded-lg"
+                                  className="p-1.5 text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
                                   title="Delete course"
                                 >
                                   <Trash2 className="w-4 h-4" />
@@ -1807,21 +2346,43 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 5. BATCHES */}
               {section === 'batches' && (
                 <div className="space-y-4 animate-fade-up">
-                  {canManageBatches && (
-                    <div className="flex justify-end">
+                  <div className="flex flex-wrap justify-between items-center gap-3">
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-medium">
+                      {(['active', 'completed', 'archived', 'all'] as const).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setBatchStatusFilter(tab)}
+                          className={`px-3 py-1.5 rounded-md capitalize transition-colors ${
+                            batchStatusFilter === tab
+                              ? 'bg-[#0B192C] text-white'
+                              : 'text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {tab === 'all'
+                            ? `All (${batches.length})`
+                            : `${tab} (${batches.filter((b) => b.status === tab).length})`}
+                        </button>
+                      ))}
+                    </div>
+                    {canManageBatches && (
                       <button
                         type="button"
-                        onClick={() => setBatchModalOpen(true)}
+                        onClick={openAddBatchModal}
                         className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
                       >
                         <Plus className="w-4 h-4" />
                         Add Batch
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                    {batches.length === 0 ? (
-                      <p className="p-8 text-sm text-slate-500 text-center">No batches created yet.</p>
+                    {filteredBatches.length === 0 ? (
+                      <p className="p-8 text-sm text-slate-500 text-center">
+                        {batchStatusFilter === 'active'
+                          ? 'No active batches yet.'
+                          : `No ${batchStatusFilter} batches found.`}
+                      </p>
                     ) : (
                       <div className="overflow-x-auto">
                         <table className="w-full text-sm">
@@ -1830,20 +2391,100 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                               <th className="px-4 py-3 font-medium">Batch Name</th>
                               <th className="px-4 py-3 font-medium">Course</th>
                               <th className="px-4 py-3 font-medium">Timing &amp; Days</th>
-                              <th className="px-4 py-3 font-medium">Instructor</th>
+                              <th className="px-4 py-3 font-medium">Students</th>
                               <th className="px-4 py-3 font-medium">Status</th>
+                              {canManageBatches && (
+                                <th className="px-4 py-3 font-medium text-right">Actions</th>
+                              )}
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {batches.map((b) => (
-                              <tr key={b.id}>
-                                <td className="px-4 py-3 font-semibold text-[#0B192C]">{b.name}</td>
-                                <td className="px-4 py-3 text-slate-700">{b.courseName}</td>
-                                <td className="px-4 py-3 text-xs text-slate-600">{b.timing} · {b.days || '—'}</td>
-                                <td className="px-4 py-3 text-slate-700">{b.instructor || '—'}</td>
-                                <td className="px-4 py-3 capitalize text-xs font-medium text-emerald-700">{b.status}</td>
-                              </tr>
-                            ))}
+                            {filteredBatches.map((b) => {
+                              const linked = getBatchLinkedCounts(b);
+                              const isArchived = b.status === 'archived';
+                              return (
+                                <tr key={b.id}>
+                                  <td className="px-4 py-3">
+                                    <p className="font-semibold text-[#0B192C]">{b.name}</p>
+                                    {b.instructor && (
+                                      <p className="text-xs text-slate-500">Instructor: {b.instructor}</p>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3 text-slate-700">{b.courseName}</td>
+                                  <td className="px-4 py-3 text-xs text-slate-600">{b.timing} · {b.days || '—'}</td>
+                                  <td className="px-4 py-3 text-xs font-mono text-slate-700">
+                                    {linked.students} enrolled
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span
+                                      className={`text-xs font-semibold px-2 py-0.5 rounded capitalize ${
+                                        b.status === 'active'
+                                          ? 'bg-emerald-50 text-emerald-800'
+                                          : b.status === 'archived'
+                                          ? 'bg-slate-200 text-slate-700'
+                                          : 'bg-blue-50 text-blue-800'
+                                      }`}
+                                    >
+                                      {b.status}
+                                    </span>
+                                  </td>
+                                  {canManageBatches && (
+                                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                                      <div className="inline-flex items-center gap-1.5">
+                                        {linked.students > 0 && (canEditStudents || isOwner) && (
+                                          <button
+                                            type="button"
+                                            disabled={lifecycleBusy}
+                                            onClick={() => openTransferBatchModal(b)}
+                                            title="Transfer students to another batch"
+                                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg"
+                                          >
+                                            <ArrowRightLeft className="w-3.5 h-3.5" />
+                                            Transfer
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => openEditBatchModal(b)}
+                                          title="Edit batch"
+                                          className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-slate-50 rounded-lg"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={lifecycleBusy}
+                                          onClick={() =>
+                                            void handleSetBatchStatus(b, isArchived ? 'active' : 'archived')
+                                          }
+                                          title={isArchived ? 'Restore batch' : 'Archive batch'}
+                                          className={`p-1.5 border rounded-lg ${
+                                            isArchived
+                                              ? 'text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                                              : 'text-slate-600 hover:text-amber-700 border-slate-200 hover:bg-amber-50'
+                                          }`}
+                                        >
+                                          {isArchived ? (
+                                            <RotateCcw className="w-3.5 h-3.5" />
+                                          ) : (
+                                            <Archive className="w-3.5 h-3.5" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={lifecycleBusy}
+                                          onClick={() => setDeletingBatch(b)}
+                                          title="Delete batch"
+                                          className="p-1.5 text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  )}
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1944,11 +2585,30 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 7. ASSIGNMENTS */}
               {section === 'assignments' && canManageAssignments && (
                 <div className="space-y-6 animate-fade-up">
-                  <div className="flex justify-between items-center">
-                    <p className="text-sm text-slate-600">Create assignments and review student submissions.</p>
+                  <div className="flex flex-wrap justify-between items-center gap-3">
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-medium">
+                      {(['active', 'archived', 'all'] as const).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setAsgStatusFilter(tab)}
+                          className={`px-3 py-1.5 rounded-md capitalize transition-colors ${
+                            asgStatusFilter === tab
+                              ? 'bg-[#0B192C] text-white'
+                              : 'text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {tab === 'all'
+                            ? `All (${assignments.length})`
+                            : tab === 'active'
+                            ? `Active (${assignments.filter((a) => (a.status || 'active') === 'active').length})`
+                            : `Archived (${assignments.filter((a) => a.status === 'archived').length})`}
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setAsgModalOpen(true)}
+                      onClick={openAddAsgModal}
                       className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
                     >
                       <Plus className="w-4 h-4" />
@@ -1956,18 +2616,71 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    {assignments.map((a) => (
-                      <div key={a.id} className="bg-white border border-slate-200 rounded-xl p-5">
-                        <p className="text-xs text-slate-500">{a.courseName} · {a.batchName} · Due {a.dueDate}</p>
-                        <h3 className="mt-1 font-display text-base font-bold text-[#0B192C]">{a.title}</h3>
-                        <p className="mt-2 text-sm text-slate-600 line-clamp-2">{a.description}</p>
-                        <p className="mt-3 text-xs font-mono text-slate-500">
-                          Max Marks: {a.maxMarks} · Submissions: {submissions.filter((s) => s.assignmentId === a.id).length}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
+                  {filteredAssignments.length === 0 ? (
+                    <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
+                      {asgStatusFilter === 'archived' ? 'No archived assignments.' : 'No active assignments found.'}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      {filteredAssignments.map((a) => {
+                        const isArchived = a.status === 'archived';
+                        const subCount = getAssignmentSubmissionCount(a);
+                        return (
+                          <div key={a.id} className={`bg-white border rounded-xl p-5 flex flex-col ${isArchived ? 'border-slate-300 opacity-90' : 'border-slate-200'}`}>
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <p className="text-xs text-slate-500">{a.courseName} · {a.batchName} · Due {a.dueDate}</p>
+                                <div className="flex flex-wrap items-center gap-2 mt-1">
+                                  <h3 className="font-display text-base font-bold text-[#0B192C]">{a.title}</h3>
+                                  {isArchived && (
+                                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-200 text-slate-700">
+                                      Archived
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditAsgModal(a)}
+                                  title="Edit assignment"
+                                  className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-slate-50 rounded-lg"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={lifecycleBusy}
+                                  onClick={() => void handleToggleAsgArchive(a)}
+                                  title={isArchived ? 'Restore assignment' : 'Archive assignment'}
+                                  className={`p-1.5 border rounded-lg ${
+                                    isArchived
+                                      ? 'text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                                      : 'text-slate-600 hover:text-amber-700 border-slate-200 hover:bg-amber-50'
+                                  }`}
+                                >
+                                  {isArchived ? <RotateCcw className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={lifecycleBusy}
+                                  onClick={() => setDeletingAsg(a)}
+                                  title="Delete assignment"
+                                  className="p-1.5 text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <p className="mt-2 text-sm text-slate-600 line-clamp-2 flex-1">{a.description}</p>
+                            <p className="mt-3 text-xs font-mono text-slate-500">
+                              Max Marks: {a.maxMarks} · Submissions: {subCount}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                     <div className="px-5 py-4 border-b border-slate-200">
@@ -2357,42 +3070,268 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         </form>
       </Modal>
 
-      {/* Delete Course Confirmation Modal */}
+      {/* View Student Modal */}
       <Modal
-        open={Boolean(deletingCourse)}
-        onClose={() => setDeletingCourse(null)}
-        title="Delete Course"
-        subtitle={deletingCourse?.title}
-        size="sm"
+        open={Boolean(viewingStudent)}
+        onClose={() => setViewingStudent(null)}
+        title="Student Profile"
+        subtitle={viewingStudent?.studentId}
+        size="md"
       >
-        {deletingCourse && (
+        {viewingStudent && (() => {
+          const linked = getStudentLinkedCounts(viewingStudent);
+          return (
+            <div className="space-y-5 text-sm">
+              <div className="flex items-center gap-4">
+                {isValidHttpOrUploadUrl(viewingStudent.photoUrl) ? (
+                  <img
+                    src={viewingStudent.photoUrl}
+                    alt={viewingStudent.fullName}
+                    referrerPolicy="no-referrer"
+                    className="w-16 h-16 rounded-full object-cover border border-slate-200"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-full bg-[#0B192C] text-white text-xl font-bold flex items-center justify-center">
+                    {viewingStudent.fullName.slice(0, 1).toUpperCase()}
+                  </div>
+                )}
+                <div>
+                  <h3 className="font-display text-lg font-bold text-[#0B192C]">{viewingStudent.fullName}</h3>
+                  <p className="text-xs text-slate-500">Father: {viewingStudent.fatherName}</p>
+                  <span
+                    className={`inline-block mt-1.5 text-xs font-semibold px-2 py-0.5 rounded ${
+                      viewingStudent.status === 'active'
+                        ? 'bg-emerald-50 text-emerald-800'
+                        : 'bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {viewingStudent.status === 'active' ? 'Active Account' : 'Deactivated'}
+                  </span>
+                </div>
+              </div>
+
+              {viewingStudent.status === 'inactive' && viewingStudent.deactivatedReason && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+                  <strong>Deactivation Reason:</strong> {viewingStudent.deactivatedReason}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs">
+                <div><span className="text-slate-500 block">CNIC / B-Form</span><span className="font-mono font-semibold text-[#0B192C]">{viewingStudent.cnic}</span></div>
+                <div><span className="text-slate-500 block">Phone / WhatsApp</span><span className="font-mono font-semibold text-[#0B192C]">{viewingStudent.phone}</span></div>
+                <div><span className="text-slate-500 block">Course</span><span className="font-semibold text-[#0B192C]">{viewingStudent.courseName}</span></div>
+                <div><span className="text-slate-500 block">Batch</span><span className="font-semibold text-[#0B192C]">{viewingStudent.batchName}</span></div>
+                <div><span className="text-slate-500 block">Class Timing</span><span className="font-medium text-slate-800">{viewingStudent.classTiming}</span></div>
+                <div><span className="text-slate-500 block">Net Monthly Fee</span><span className="font-mono font-semibold text-[#0B192C]">{formatPKR(viewingStudent.netMonthlyFee)}</span></div>
+                <div><span className="text-slate-500 block">Admission Date</span><span className="font-mono text-slate-800">{viewingStudent.admissionDate}</span></div>
+                <div><span className="text-slate-500 block">Linked Email</span><span className="text-slate-800 truncate block">{viewingStudent.loginEmail || '—'}</span></div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-2 text-center">
+                {[
+                  { label: 'Attendance', value: linked.attendance },
+                  { label: 'Fee Vouchers', value: linked.fees },
+                  { label: 'Payments', value: linked.payments },
+                  { label: 'Submissions', value: linked.submissions },
+                ].map((stat) => (
+                  <div key={stat.label} className="p-2.5 bg-white border border-slate-200 rounded-lg">
+                    <p className="font-mono text-base font-bold text-[#0B192C]">{stat.value}</p>
+                    <p className="text-[11px] text-slate-500">{stat.label}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                {canEditStudents && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const st = viewingStudent;
+                      setViewingStudent(null);
+                      setEditingStudent({ ...st });
+                    }}
+                    className="px-4 py-2 text-xs font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-lg"
+                  >
+                    Edit Record
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setViewingStudent(null)}
+                  className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* Deactivate Student Modal */}
+      <Modal
+        open={Boolean(deactivatingStudent)}
+        onClose={() => setDeactivatingStudent(null)}
+        title="Deactivate Student Account"
+        subtitle={deactivatingStudent ? `${deactivatingStudent.fullName} (${deactivatingStudent.studentId})` : ''}
+        size="md"
+      >
+        {deactivatingStudent && (
           <div className="space-y-4">
-            <p className="text-sm text-slate-600">
-              Are you sure you want to delete <strong>{deletingCourse.title}</strong> ({deletingCourse.code})? It will be removed from the public Courses section immediately.
-            </p>
-            <div className="flex justify-end gap-2">
+            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900 space-y-1.5">
+              <p className="font-semibold">Deactivating blocks portal access while keeping all history safe:</p>
+              <ul className="list-disc pl-5 text-xs space-y-1">
+                <li>Immediately blocks Student Portal login and signs out active sessions.</li>
+                <li>Prevents new assignment submissions and active student services.</li>
+                <li>Preserves all attendance, fee records, payment history, and submitted assignments.</li>
+              </ul>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Reason for deactivation (optional)
+              </label>
+              <input
+                type="text"
+                maxLength={240}
+                value={deactivationReason}
+                onChange={(e) => setDeactivationReason(e.target.value)}
+                placeholder="e.g. Completed course, left institute, fee freeze..."
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setDeletingCourse(null)}
+                disabled={lifecycleBusy}
+                onClick={() => setDeactivatingStudent(null)}
                 className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleConfirmDeleteCourse}
-                className="px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
+                disabled={lifecycleBusy}
+                onClick={() => void handleConfirmDeactivateStudent()}
+                className="px-5 py-2 text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-60 rounded-lg"
               >
-                Delete Course
+                {lifecycleBusy ? 'Deactivating...' : 'Deactivate Student'}
               </button>
             </div>
           </div>
         )}
       </Modal>
 
-      {/* Add Batch Modal */}
-      <Modal open={batchModalOpen} onClose={() => setBatchModalOpen(false)} title="Create Batch" size="md">
-        <form onSubmit={handleCreateBatch} className="space-y-4">
+      {/* Delete Student Confirmation Modal */}
+      {(() => {
+        const linked = deletingStudent ? getStudentLinkedCounts(deletingStudent) : null;
+        const totalLinked = linked ? linked.attendance + linked.fees + linked.payments + linked.submissions : 0;
+        const hasHistory = totalLinked > 0;
+        return (
+          <ConfirmActionModal
+            open={Boolean(deletingStudent)}
+            onClose={() => setDeletingStudent(null)}
+            title="Delete Student Record"
+            subtitle={deletingStudent ? `${deletingStudent.fullName} (${deletingStudent.studentId})` : ''}
+            tone={hasHistory ? 'warning' : 'danger'}
+            confirmDisabled={hasHistory}
+            requireText="DELETE"
+            busy={lifecycleBusy}
+            description={
+              hasHistory ? (
+                <p>
+                  <strong>{deletingStudent?.fullName}</strong> has historical institute records and{' '}
+                  <strong>cannot be permanently deleted</strong>. Deactivate this account instead to revoke login access while keeping audit records intact.
+                </p>
+              ) : (
+                <p>
+                  Permanently remove the empty student profile for <strong>{deletingStudent?.fullName}</strong> ({deletingStudent?.studentId})? This action cannot be undone.
+                </p>
+              )
+            }
+            impactItems={
+              linked
+                ? [
+                    `${linked.attendance} attendance record(s)`,
+                    `${linked.fees} monthly fee voucher(s)`,
+                    `${linked.payments} payment record(s)`,
+                    `${linked.submissions} assignment submission(s)`,
+                  ]
+                : undefined
+            }
+            alternativeLabel={deletingStudent?.status === 'active' ? 'Deactivate Instead' : undefined}
+            onAlternative={() => {
+              const st = deletingStudent;
+              setDeletingStudent(null);
+              if (st) {
+                setDeactivatingStudent(st);
+                setDeactivationReason('');
+              }
+            }}
+            confirmLabel="Permanently Delete"
+            onConfirm={handleConfirmDeleteStudent}
+          />
+        );
+      })()}
+
+      {/* Delete Course Confirmation Modal */}
+      {(() => {
+        const linked = deletingCourse ? getCourseLinkedCounts(deletingCourse) : null;
+        const hasLinked = linked
+          ? linked.students + linked.batches + linked.assignments + linked.admissions > 0
+          : false;
+        return (
+          <ConfirmActionModal
+            open={Boolean(deletingCourse)}
+            onClose={() => setDeletingCourse(null)}
+            title="Delete Course"
+            subtitle={deletingCourse ? `${deletingCourse.title} (${deletingCourse.code})` : ''}
+            tone={hasLinked ? 'warning' : 'danger'}
+            confirmDisabled={hasLinked}
+            requireText="DELETE"
+            busy={lifecycleBusy}
+            description={
+              hasLinked ? (
+                <p>
+                  <strong>{deletingCourse?.title}</strong> is linked to existing student, batch, assignment, or admission records and <strong>cannot be permanently deleted</strong>. Archive it instead to hide it from the public website while protecting historical records.
+                </p>
+              ) : (
+                <p>
+                  Permanently delete <strong>{deletingCourse?.title}</strong> ({deletingCourse?.code})? It will be removed from the public Courses section immediately.
+                </p>
+              )
+            }
+            impactItems={
+              linked
+                ? [
+                    `${linked.students} enrolled/historical student(s)`,
+                    `${linked.batches} batch(es)`,
+                    `${linked.assignments} assignment(s)`,
+                    `${linked.admissions} admission application(s)`,
+                  ]
+                : undefined
+            }
+            alternativeLabel={deletingCourse?.status === 'active' ? 'Archive Instead' : undefined}
+            onAlternative={() => {
+              if (deletingCourse) void handleToggleCourseArchive(deletingCourse);
+            }}
+            confirmLabel="Permanently Delete"
+            onConfirm={handleConfirmDeleteCourse}
+          />
+        );
+      })()}
+
+      {/* Add / Edit Batch Modal */}
+      <Modal
+        open={batchModalOpen}
+        onClose={() => {
+          setBatchModalOpen(false);
+          setEditingBatch(null);
+        }}
+        title={editingBatch ? 'Edit Batch' : 'Create Batch'}
+        subtitle={editingBatch?.name}
+        size="md"
+      >
+        <form onSubmit={handleSaveBatch} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Batch Name</label>
             <input type="text" required value={batchForm.name} onChange={(e) => setBatchForm({ ...batchForm, name: e.target.value })} placeholder="Batch 01 - Evening" className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
@@ -2401,7 +3340,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
             <label className="block text-xs font-medium text-slate-600 mb-1">Course</label>
             <select required value={batchForm.courseId} onChange={(e) => setBatchForm({ ...batchForm, courseId: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
               <option value="">Select course...</option>
-              {courses.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+              {courses.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.title}{c.status === 'archived' ? ' (Archived)' : ''}
+                </option>
+              ))}
             </select>
           </div>
           <div className="grid grid-cols-2 gap-4">
@@ -2422,16 +3365,225 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               <input type="date" value={batchForm.startDate} onChange={(e) => setBatchForm({ ...batchForm, startDate: e.target.value })} className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg" />
             </div>
           </div>
+          {editingBatch && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Batch Status</label>
+              <select
+                value={batchForm.status}
+                onChange={(e) =>
+                  setBatchForm({ ...batchForm, status: e.target.value as 'active' | 'completed' | 'archived' })
+                }
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="active">Active</option>
+                <option value="completed">Completed</option>
+                <option value="archived">Archived</option>
+              </select>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setBatchModalOpen(false)} className="px-4 py-2 text-sm border border-slate-200 rounded-lg">Cancel</button>
-            <button type="submit" className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] rounded-lg">Create Batch</button>
+            <button
+              type="button"
+              onClick={() => {
+                setBatchModalOpen(false);
+                setEditingBatch(null);
+              }}
+              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={lifecycleBusy}
+              className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] disabled:opacity-60 rounded-lg"
+            >
+              {lifecycleBusy ? 'Saving...' : editingBatch ? 'Save Changes' : 'Create Batch'}
+            </button>
           </div>
         </form>
       </Modal>
 
-      {/* Create Assignment Modal */}
-      <Modal open={asgModalOpen} onClose={() => setAsgModalOpen(false)} title="Create Assignment" size="md">
-        <form onSubmit={handleCreateAssignment} className="space-y-4">
+      {/* Transfer Batch Students Modal */}
+      <Modal
+        open={Boolean(transferSourceBatch)}
+        onClose={() => setTransferSourceBatch(null)}
+        title="Transfer Students to Another Batch"
+        subtitle={transferSourceBatch ? `From: ${transferSourceBatch.name}` : ''}
+        size="md"
+      >
+        {transferSourceBatch && (() => {
+          const sourceStudents = students.filter((s) => s.batchId === transferSourceBatch.id);
+          const targetOptions = batches.filter((b) => b.id !== transferSourceBatch.id && b.status === 'active');
+          return (
+            <form onSubmit={handleTransferBatchStudents} className="space-y-4">
+              {targetOptions.length === 0 ? (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900">
+                  No other active batches exist. Create a new active batch first before transferring students.
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Destination Active Batch</label>
+                    <select
+                      required
+                      value={transferTargetBatchId}
+                      onChange={(e) => setTransferTargetBatchId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="">Select destination batch...</option>
+                      {targetOptions.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} · {b.courseName} ({b.timing})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs text-slate-600">
+                      <span>Select students ({transferSelectedIds.length}/{sourceStudents.length})</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTransferSelectedIds(
+                            transferSelectedIds.length === sourceStudents.length
+                              ? []
+                              : sourceStudents.map((s) => s.id)
+                          )
+                        }
+                        className="font-semibold text-[#1D4ED8] hover:underline"
+                      >
+                        {transferSelectedIds.length === sourceStudents.length ? 'Clear All' : 'Select All'}
+                      </button>
+                    </div>
+                    <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                      {sourceStudents.map((s) => {
+                        const checked = transferSelectedIds.includes(s.id);
+                        return (
+                          <label key={s.id} className="flex items-center gap-3 px-3 py-2 text-sm hover:bg-slate-50 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setTransferSelectedIds((prev) =>
+                                  checked ? prev.filter((id) => id !== s.id) : [...prev, s.id]
+                                )
+                              }
+                              className="rounded border-slate-300 text-[#1D4ED8]"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-medium text-[#0B192C] truncate">{s.fullName}</p>
+                              <p className="text-[11px] font-mono text-slate-500">{s.studentId} · {s.status}</p>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Historical attendance, fee vouchers, and assignment submissions remain preserved.
+                  </p>
+                </>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={lifecycleBusy}
+                  onClick={() => setTransferSourceBatch(null)}
+                  className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                {targetOptions.length > 0 && (
+                  <button
+                    type="submit"
+                    disabled={lifecycleBusy || !transferTargetBatchId || transferSelectedIds.length === 0}
+                    className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-lg"
+                  >
+                    {lifecycleBusy
+                      ? 'Transferring...'
+                      : `Transfer ${transferSelectedIds.length} Student(s)`}
+                  </button>
+                )}
+              </div>
+            </form>
+          );
+        })()}
+      </Modal>
+
+      {/* Delete Batch Confirmation Modal */}
+      {(() => {
+        const linked = deletingBatch ? getBatchLinkedCounts(deletingBatch) : null;
+        const hasLinked = linked
+          ? linked.students + linked.assignments + linked.attendance > 0
+          : false;
+        return (
+          <ConfirmActionModal
+            open={Boolean(deletingBatch)}
+            onClose={() => setDeletingBatch(null)}
+            title="Delete Batch"
+            subtitle={deletingBatch?.name}
+            tone={hasLinked ? 'warning' : 'danger'}
+            confirmDisabled={hasLinked}
+            requireText="DELETE"
+            busy={lifecycleBusy}
+            description={
+              hasLinked ? (
+                <div className="space-y-2">
+                  <p>
+                    <strong>{deletingBatch?.name}</strong> has linked students, assignments, or attendance records and <strong>cannot be permanently deleted</strong>.
+                  </p>
+                  {linked && linked.students > 0 && (canEditStudents || isOwner) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = deletingBatch;
+                        setDeletingBatch(null);
+                        if (b) openTransferBatchModal(b);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded-lg"
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5" />
+                      Transfer {linked.students} Student(s) to Another Batch
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <p>
+                  Permanently delete empty batch <strong>{deletingBatch?.name}</strong>? This action cannot be undone.
+                </p>
+              )
+            }
+            impactItems={
+              linked
+                ? [
+                    `${linked.students} enrolled student(s)`,
+                    `${linked.assignments} assignment(s)`,
+                    `${linked.attendance} historical attendance record(s)`,
+                  ]
+                : undefined
+            }
+            alternativeLabel={deletingBatch?.status !== 'archived' ? 'Archive Batch Instead' : undefined}
+            onAlternative={() => {
+              if (deletingBatch) void handleSetBatchStatus(deletingBatch, 'archived');
+            }}
+            confirmLabel="Permanently Delete"
+            onConfirm={handleConfirmDeleteBatch}
+          />
+        );
+      })()}
+
+      {/* Create / Edit Assignment Modal */}
+      <Modal
+        open={asgModalOpen}
+        onClose={() => {
+          setAsgModalOpen(false);
+          setEditingAsg(null);
+        }}
+        title={editingAsg ? 'Edit Assignment' : 'Create Assignment'}
+        subtitle={editingAsg?.title}
+        size="md"
+      >
+        <form onSubmit={handleSaveAssignment} className="space-y-4">
           <input type="text" required placeholder="Assignment title" value={asgForm.title} onChange={(e) => setAsgForm({ ...asgForm, title: e.target.value })} className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg" />
           <textarea rows={3} required placeholder="Instructions & requirements..." value={asgForm.description} onChange={(e) => setAsgForm({ ...asgForm, description: e.target.value })} className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg" />
           <div className="grid grid-cols-2 gap-4">
@@ -2441,23 +3593,76 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
             </select>
             <select value={asgForm.batchId} onChange={(e) => setAsgForm({ ...asgForm, batchId: e.target.value })} className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
               <option value="ALL">All Batches</option>
-              {batches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              {batches.map((b) => <option key={b.id} value={b.id}>{b.name}{b.status === 'archived' ? ' (Archived)' : ''}</option>)}
             </select>
             <input type="date" required value={asgForm.dueDate} onChange={(e) => setAsgForm({ ...asgForm, dueDate: e.target.value })} className="px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg" />
             <input type="number" min={1} required value={asgForm.maxMarks} onChange={(e) => setAsgForm({ ...asgForm, maxMarks: e.target.value })} placeholder="Max Marks" className="px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg" />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Attach File (PDF, image, DOC/DOCX, optional)</label>
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              {editingAsg?.attachmentName
+                ? `Replace Attachment (current: ${editingAsg.attachmentName})`
+                : 'Attach File (PDF, image, DOC/DOCX, optional)'}
+            </label>
             <input type="file" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx" onChange={(e) => setAsgFile(e.target.files?.[0] || null)} className="w-full text-sm text-slate-600" />
           </div>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setAsgModalOpen(false)} className="px-4 py-2 text-sm border border-slate-200 rounded-lg">Cancel</button>
+            <button
+              type="button"
+              onClick={() => {
+                setAsgModalOpen(false);
+                setEditingAsg(null);
+              }}
+              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
             <button type="submit" disabled={asgBusy} className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] rounded-lg">
-              {asgBusy ? 'Publishing...' : 'Publish Assignment'}
+              {asgBusy ? 'Saving...' : editingAsg ? 'Save Changes' : 'Publish Assignment'}
             </button>
           </div>
         </form>
       </Modal>
+
+      {/* Delete Assignment Confirmation Modal */}
+      {(() => {
+        const subCount = deletingAsg ? getAssignmentSubmissionCount(deletingAsg) : 0;
+        const hasSubmissions = subCount > 0;
+        return (
+          <ConfirmActionModal
+            open={Boolean(deletingAsg)}
+            onClose={() => setDeletingAsg(null)}
+            title="Delete Assignment"
+            subtitle={deletingAsg?.title}
+            tone={hasSubmissions ? 'warning' : 'danger'}
+            confirmDisabled={hasSubmissions}
+            requireText="DELETE"
+            busy={lifecycleBusy}
+            description={
+              hasSubmissions ? (
+                <p>
+                  <strong>{deletingAsg?.title}</strong> has <strong>{subCount} student submission(s)</strong> and{' '}
+                  <strong>cannot be permanently deleted</strong>. Archive it instead to hide it from new submissions while preserving all student work and marks.
+                </p>
+              ) : (
+                <p>
+                  Permanently delete assignment <strong>{deletingAsg?.title}</strong>? No student submissions are linked to it.
+                </p>
+              )
+            }
+            impactItems={[
+              `${subCount} submitted student work record(s)`,
+              'Graded marks and feedback remain untouched when archived.',
+            ]}
+            alternativeLabel={(deletingAsg?.status || 'active') === 'active' ? 'Archive Instead' : undefined}
+            onAlternative={() => {
+              if (deletingAsg) void handleToggleAsgArchive(deletingAsg);
+            }}
+            confirmLabel="Permanently Delete"
+            onConfirm={handleConfirmDeleteAssignment}
+          />
+        );
+      })()}
 
       {/* Grade Submission Modal */}
       <Modal open={Boolean(gradeTarget)} onClose={() => setGradeTarget(null)} title="Grade Submission" subtitle={gradeTarget ? `${gradeTarget.studentName} · ${gradeTarget.assignmentTitle}` : ''} size="sm">

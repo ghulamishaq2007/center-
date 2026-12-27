@@ -1,7 +1,22 @@
-import { CheckCircle2, Eye, MessageCircle, Search, UserPlus } from 'lucide-react';
+import {
+  Archive,
+  CheckCircle2,
+  Eye,
+  MessageCircle,
+  Pencil,
+  RotateCcw,
+  Search,
+  Trash2,
+  UserPlus,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Modal } from '../Modal';
-import { updateAdmissionStatus } from '../../lib/firestoreService';
+import { ConfirmActionModal } from './ConfirmActionModal';
+import {
+  deleteAdmissionDoc,
+  updateAdmissionDetails,
+  updateAdmissionStatus,
+} from '../../lib/firestoreService';
 import { logStaffActivity, type AuditActor } from '../../lib/staffService';
 import type { AdmissionApplication, AdmissionStatus, Course } from '../../lib/types';
 import { formatPKR } from '../../lib/utils';
@@ -23,6 +38,10 @@ const STATUS_META: Record<AdmissionStatus, { label: string; className: string }>
     label: 'Rejected',
     className: 'bg-red-50 text-red-800 border-red-200',
   },
+  archived: {
+    label: 'Archived',
+    className: 'bg-slate-100 text-slate-700 border-slate-300',
+  },
 };
 
 function toWhatsAppDigits(phone: string): string {
@@ -38,6 +57,8 @@ interface AdmissionsSectionProps {
   courses: Course[];
   canManage: boolean;
   canAddStudents: boolean;
+  canDelete: boolean;
+  isOwner: boolean;
   actor: AuditActor | null;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
@@ -49,6 +70,8 @@ export function AdmissionsSection({
   courses,
   canManage,
   canAddStudents,
+  canDelete,
+  isOwner,
   actor,
   onRefresh,
   onToast,
@@ -56,19 +79,31 @@ export function AdmissionsSection({
 }: AdmissionsSectionProps) {
   const [search, setSearch] = useState('');
   const [courseFilter, setCourseFilter] = useState('ALL');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | AdmissionStatus>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'ALL' | AdmissionStatus>('ACTIVE');
+
+  // Detail & Edit modal state
   const [selected, setSelected] = useState<AdmissionApplication | null>(null);
+  const [editMode, setEditMode] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [draftFather, setDraftFather] = useState('');
+  const [draftPhone, setDraftPhone] = useState('');
+  const [draftEducation, setDraftEducation] = useState('');
+  const [draftAddress, setDraftAddress] = useState('');
   const [draftStatus, setDraftStatus] = useState<AdmissionStatus>('pending');
   const [draftNote, setDraftNote] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // Delete confirmation modal state
+  const [deleteTarget, setDeleteTarget] = useState<AdmissionApplication | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
   const counts = useMemo(() => {
     return {
-      total: admissions.length,
+      total: admissions.filter((a) => a.status !== 'archived').length,
       pending: admissions.filter((a) => a.status === 'pending').length,
-      contacted: admissions.filter((a) => a.status === 'contacted').length,
       approved: admissions.filter((a) => a.status === 'approved').length,
       rejected: admissions.filter((a) => a.status === 'rejected').length,
+      archived: admissions.filter((a) => a.status === 'archived').length,
     };
   }, [admissions]);
 
@@ -76,7 +111,8 @@ export function AdmissionsSection({
     const q = search.trim().toLowerCase();
     return admissions.filter((a) => {
       if (courseFilter !== 'ALL' && a.courseId !== courseFilter) return false;
-      if (statusFilter !== 'ALL' && a.status !== statusFilter) return false;
+      if (statusFilter === 'ACTIVE' && a.status === 'archived') return false;
+      if (statusFilter !== 'ALL' && statusFilter !== 'ACTIVE' && a.status !== statusFilter) return false;
       if (!q) return true;
       return (
         a.fullName.toLowerCase().includes(q) ||
@@ -89,30 +125,38 @@ export function AdmissionsSection({
     });
   }, [admissions, search, courseFilter, statusFilter]);
 
-  const openDetails = (app: AdmissionApplication) => {
+  const openDetails = (app: AdmissionApplication, startEdit = false) => {
     setSelected(app);
+    setEditMode(startEdit);
+    setDraftName(app.fullName);
+    setDraftFather(app.fatherName);
+    setDraftPhone(app.whatsappNumber);
+    setDraftEducation(app.education);
+    setDraftAddress(app.address || '');
     setDraftStatus(app.status);
     setDraftNote(app.adminNote || '');
   };
 
-  const handleSaveStatus = async () => {
-    if (!selected || !canManage) return;
+  const handleQuickStatus = async (app: AdmissionApplication, nextStatus: AdmissionStatus, label: string) => {
+    if (!canManage) return;
     setSaving(true);
     try {
       await updateAdmissionStatus({
-        admissionId: selected.id,
-        status: draftStatus,
-        adminNote: draftNote,
+        admissionId: app.id,
+        status: nextStatus,
+        adminNote: app.adminNote,
       });
       await logStaffActivity(actor, {
-        action: 'admission_status_updated',
+        action: `admission_${nextStatus}`,
         targetType: 'admissions',
-        targetId: selected.id,
-        details: `Updated admission for ${selected.fullName} (${selected.courseName}) to ${draftStatus}.`,
+        targetId: app.id,
+        details: `${label} admission request for ${app.fullName} (${app.courseName}).`,
       });
-      const updated = { ...selected, status: draftStatus, adminNote: draftNote.trim() };
-      setSelected(updated);
-      onToast(`Admission status updated to ${STATUS_META[draftStatus].label}.`);
+      if (selected?.id === app.id) {
+        setSelected({ ...app, status: nextStatus });
+        setDraftStatus(nextStatus);
+      }
+      onToast(`Admission for ${app.fullName} marked as ${STATUS_META[nextStatus].label}.`);
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to update admission status.');
@@ -121,16 +165,82 @@ export function AdmissionsSection({
     }
   };
 
+  const handleSaveChanges = async () => {
+    if (!selected || !canManage) return;
+    if (draftName.trim().length < 2 || draftFather.trim().length < 2) {
+      onToast('Student name and father name must be at least 2 characters.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateAdmissionDetails({
+        admissionId: selected.id,
+        fullName: draftName,
+        fatherName: draftFather,
+        whatsappNumber: draftPhone,
+        education: draftEducation,
+        address: draftAddress,
+        status: draftStatus,
+        adminNote: draftNote,
+      });
+      await logStaffActivity(actor, {
+        action: 'admission_updated',
+        targetType: 'admissions',
+        targetId: selected.id,
+        details: `Edited admission details for ${draftName.trim()} (${selected.courseName}) — status: ${draftStatus}.`,
+      });
+      setSelected({
+        ...selected,
+        fullName: draftName.trim(),
+        fatherName: draftFather.trim(),
+        whatsappNumber: draftPhone.trim(),
+        education: draftEducation.trim(),
+        address: draftAddress.trim(),
+        status: draftStatus,
+        adminNote: draftNote.trim(),
+      });
+      setEditMode(false);
+      onToast('Admission record updated.');
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to save admission changes.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    try {
+      await deleteAdmissionDoc(deleteTarget.id);
+      await logStaffActivity(actor, {
+        action: 'admission_deleted',
+        targetType: 'admissions',
+        targetId: deleteTarget.id,
+        details: `Permanently deleted admission request for ${deleteTarget.fullName} (CNIC: ${deleteTarget.cnic}, Course: ${deleteTarget.courseName}).`,
+      });
+      if (selected?.id === deleteTarget.id) setSelected(null);
+      setDeleteTarget(null);
+      onToast(`Admission application for ${deleteTarget.fullName} deleted.`);
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to delete admission record.');
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5 animate-fade-up">
       {/* Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {[
-          { label: 'Total Requests', value: counts.total, color: 'text-[#0B192C]' },
+          { label: 'Active Requests', value: counts.total, color: 'text-[#0B192C]' },
           { label: 'Pending', value: counts.pending, color: 'text-amber-700' },
-          { label: 'Contacted', value: counts.contacted, color: 'text-[#1D4ED8]' },
           { label: 'Approved', value: counts.approved, color: 'text-emerald-700' },
           { label: 'Rejected', value: counts.rejected, color: 'text-red-700' },
+          { label: 'Archived', value: counts.archived, color: 'text-slate-600' },
         ].map((item) => (
           <div key={item.label} className="bg-white border border-slate-200 rounded-xl p-4">
             <p className="text-xs font-medium text-slate-500">{item.label}</p>
@@ -167,14 +277,16 @@ export function AdmissionsSection({
         </select>
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as 'ALL' | AdmissionStatus)}
+          onChange={(e) => setStatusFilter(e.target.value as 'ACTIVE' | 'ALL' | AdmissionStatus)}
           className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
         >
+          <option value="ACTIVE">Active (Hide Archived)</option>
           <option value="ALL">All Statuses</option>
           <option value="pending">Pending</option>
           <option value="contacted">Contacted</option>
           <option value="approved">Approved</option>
           <option value="rejected">Rejected</option>
+          <option value="archived">Archived</option>
         </select>
       </div>
 
@@ -202,6 +314,7 @@ export function AdmissionsSection({
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((app) => {
                   const meta = STATUS_META[app.status] || STATUS_META.pending;
+                  const canDeleteApp = isOwner || (canDelete && !app.convertedStudentId);
                   return (
                     <tr key={app.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
@@ -234,15 +347,45 @@ export function AdmissionsSection({
                         </div>
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => openDetails(app)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-100 rounded-lg"
+                            onClick={() => openDetails(app, false)}
+                            title="View details"
+                            className="p-1.5 text-slate-600 hover:text-[#0B192C] border border-slate-200 hover:bg-slate-100 rounded-lg"
                           >
                             <Eye className="w-3.5 h-3.5" />
-                            View
                           </button>
+                          {canManage && (
+                            <button
+                              type="button"
+                              onClick={() => openDetails(app, true)}
+                              title="Edit admission"
+                              className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-blue-50 rounded-lg"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canManage && app.status !== 'archived' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleQuickStatus(app, 'archived', 'Archived')}
+                              title="Archive admission"
+                              className="p-1.5 text-slate-600 hover:text-amber-700 border border-slate-200 hover:bg-amber-50 rounded-lg"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canManage && app.status === 'archived' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleQuickStatus(app, 'pending', 'Restored')}
+                              title="Restore admission"
+                              className="p-1.5 text-emerald-700 border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 rounded-lg"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           {canAddStudents &&
                             app.status === 'approved' &&
                             !app.convertedStudentId && (
@@ -255,6 +398,16 @@ export function AdmissionsSection({
                                 Convert
                               </button>
                             )}
+                          {canDeleteApp && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(app)}
+                              title="Delete duplicate application"
+                              className="p-1.5 text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -266,80 +419,168 @@ export function AdmissionsSection({
         )}
       </div>
 
-      {/* Admission Details Modal */}
+      {/* Admission Details / Edit Modal */}
       <Modal
         open={Boolean(selected)}
         onClose={() => setSelected(null)}
-        title="Admission Application Details"
+        title={editMode ? 'Edit Admission Application' : 'Admission Application Details'}
         subtitle={selected ? `${selected.fullName} · ${selected.courseName}` : undefined}
         size="lg"
       >
         {selected && (
           <div className="space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl p-4">
-              <div>
-                <p className="text-xs text-slate-500">Student Full Name</p>
-                <p className="font-semibold text-[#0B192C]">{selected.fullName}</p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Father Name</p>
-                <p className="font-medium text-[#0B192C]">{selected.fatherName}</p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">CNIC / B-Form Number</p>
-                <p className="font-mono text-[#0B192C]">{selected.cnic}</p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">WhatsApp Number</p>
-                <p className="font-mono text-[#0B192C]">{selected.whatsappNumber}</p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Selected Course</p>
-                <p className="font-medium text-[#0B192C]">{selected.courseName}</p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Monthly Course Fee</p>
-                <p className="font-mono font-semibold text-[#0B192C]">
-                  {formatPKR(selected.courseFee)}/mo
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Education</p>
-                <p className="text-[#0B192C]">{selected.education}</p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500">Submitted On</p>
-                <p className="font-mono text-xs text-[#0B192C]">
-                  {selected.createdAt &&
-                  typeof selected.createdAt === 'object' &&
-                  'toDate' in selected.createdAt &&
-                  typeof (selected.createdAt as { toDate: () => Date }).toDate === 'function'
-                    ? (selected.createdAt as { toDate: () => Date })
-                        .toDate()
-                        .toLocaleDateString('en-PK', {
-                          day: 'numeric',
-                          month: 'short',
-                          year: 'numeric',
-                        })
-                    : '—'}
-                </p>
-              </div>
-              <div className="sm:col-span-2">
-                <p className="text-xs text-slate-500">Address</p>
-                <p className="text-[#0B192C]">{selected.address || 'Not provided'}</p>
-              </div>
-              {selected.convertedStudentId && (
-                <div className="sm:col-span-2 pt-2 border-t border-slate-200">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
-                    <CheckCircle2 className="w-4 h-4" />
-                    Converted to Student Account: <span className="font-mono">{selected.convertedStudentId}</span>
-                  </span>
+            {editMode && canManage ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
                 </div>
-              )}
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Father Name</label>
+                  <input
+                    type="text"
+                    value={draftFather}
+                    onChange={(e) => setDraftFather(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">WhatsApp Number</label>
+                  <input
+                    type="tel"
+                    value={draftPhone}
+                    onChange={(e) => setDraftPhone(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Education</label>
+                  <input
+                    type="text"
+                    value={draftEducation}
+                    onChange={(e) => setDraftEducation(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Address</label>
+                  <input
+                    type="text"
+                    value={draftAddress}
+                    onChange={(e) => setDraftAddress(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl p-4">
+                <div>
+                  <p className="text-xs text-slate-500">Student Full Name</p>
+                  <p className="font-semibold text-[#0B192C]">{selected.fullName}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Father Name</p>
+                  <p className="font-medium text-[#0B192C]">{selected.fatherName}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">CNIC / B-Form Number</p>
+                  <p className="font-mono text-[#0B192C]">{selected.cnic}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">WhatsApp Number</p>
+                  <p className="font-mono text-[#0B192C]">{selected.whatsappNumber}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Selected Course</p>
+                  <p className="font-medium text-[#0B192C]">{selected.courseName}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Monthly Course Fee</p>
+                  <p className="font-mono font-semibold text-[#0B192C]">
+                    {formatPKR(selected.courseFee)}/mo
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Education</p>
+                  <p className="text-[#0B192C]">{selected.education}</p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Submitted On</p>
+                  <p className="font-mono text-xs text-[#0B192C]">
+                    {selected.createdAt &&
+                    typeof selected.createdAt === 'object' &&
+                    'toDate' in selected.createdAt &&
+                    typeof (selected.createdAt as { toDate: () => Date }).toDate === 'function'
+                      ? (selected.createdAt as { toDate: () => Date })
+                          .toDate()
+                          .toLocaleDateString('en-PK', {
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric',
+                          })
+                      : '—'}
+                  </p>
+                </div>
+                <div className="sm:col-span-2">
+                  <p className="text-xs text-slate-500">Address</p>
+                  <p className="text-[#0B192C]">{selected.address || 'Not provided'}</p>
+                </div>
+                {selected.convertedStudentId && (
+                  <div className="sm:col-span-2 pt-2 border-t border-slate-200">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+                      <CheckCircle2 className="w-4 h-4" />
+                      Converted to Student Account: <span className="font-mono">{selected.convertedStudentId}</span>
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {canManage && (
               <div className="space-y-3 border-t border-slate-200 pt-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleQuickStatus(selected, 'approved', 'Approved')}
+                    className="px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg"
+                  >
+                    Approve Admission
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleQuickStatus(selected, 'rejected', 'Rejected')}
+                    className="px-3 py-1.5 text-xs font-semibold text-red-800 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg"
+                  >
+                    Reject Admission
+                  </button>
+                  {selected.status !== 'archived' ? (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleQuickStatus(selected, 'archived', 'Archived')}
+                      className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg"
+                    >
+                      Archive
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleQuickStatus(selected, 'pending', 'Restored')}
+                      className="px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg"
+                    >
+                      Restore to Pending
+                    </button>
+                  )}
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -354,6 +595,7 @@ export function AdmissionsSection({
                       <option value="contacted">Contacted</option>
                       <option value="approved">Approved</option>
                       <option value="rejected">Rejected</option>
+                      <option value="archived">Archived</option>
                     </select>
                   </div>
                 </div>
@@ -384,6 +626,15 @@ export function AdmissionsSection({
                 Chat Applicant
               </a>
               <div className="flex flex-wrap items-center gap-2">
+                {canManage && !editMode && (
+                  <button
+                    type="button"
+                    onClick={() => setEditMode(true)}
+                    className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg"
+                  >
+                    Edit Details
+                  </button>
+                )}
                 {canAddStudents &&
                   selected.status === 'approved' &&
                   !selected.convertedStudentId && (
@@ -404,10 +655,10 @@ export function AdmissionsSection({
                   <button
                     type="button"
                     disabled={saving}
-                    onClick={handleSaveStatus}
+                    onClick={() => void handleSaveChanges()}
                     className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
                   >
-                    {saving ? 'Saving...' : 'Save Status'}
+                    {saving ? 'Saving...' : 'Save Changes'}
                   </button>
                 )}
               </div>
@@ -415,6 +666,48 @@ export function AdmissionsSection({
           </div>
         )}
       </Modal>
+
+      {/* Safe Delete Duplicate Confirmation */}
+      <ConfirmActionModal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="Delete Admission Application"
+        subtitle={deleteTarget ? `${deleteTarget.fullName} · ${deleteTarget.cnic}` : ''}
+        description={
+          <p>
+            You are about to permanently delete the admission request for <strong>{deleteTarget?.fullName}</strong> ({deleteTarget?.courseName}).
+          </p>
+        }
+        impactItems={
+          deleteTarget?.convertedStudentId
+            ? [
+                `WARNING: This admission was already converted to student account ${deleteTarget.convertedStudentId}.`,
+                'Deleting the admission record will NOT delete the student account, fees, or payments.',
+                'Consider archiving this record instead of deleting it.',
+              ]
+            : [
+                'Only use permanent deletion for duplicate or spam applications.',
+                'Consider archiving if you may want to keep a record for follow-up.',
+              ]
+        }
+        confirmLabel="Delete Permanently"
+        requireText="DELETE"
+        confirmDisabled={Boolean(deleteTarget?.convertedStudentId) && !isOwner}
+        alternativeLabel={
+          deleteTarget && deleteTarget.status !== 'archived' ? 'Archive Instead' : undefined
+        }
+        onAlternative={
+          deleteTarget && deleteTarget.status !== 'archived'
+            ? () => {
+                const target = deleteTarget;
+                setDeleteTarget(null);
+                void handleQuickStatus(target, 'archived', 'Archived');
+              }
+            : undefined
+        }
+        busy={deleteBusy}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

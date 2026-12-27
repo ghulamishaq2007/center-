@@ -182,10 +182,14 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         .sort((a, b) => b.date.localeCompare(a.date));
       setAttendance(attList);
 
+      const submittedIds = new Set(
+        subSnap.docs.map((d) => (d.data() as Omit<Submission, 'id'>).assignmentId)
+      );
       const allAsg = asgSnap.docs
         .map((d) => ({ id: d.id, ...(d.data() as Omit<Assignment, 'id'>) }))
         .filter(
           (a) =>
+            (a.status !== 'archived' || submittedIds.has(a.id)) &&
             (a.courseId === 'ALL' || a.courseId === student.courseId) &&
             (a.batchId === 'ALL' || a.batchId === student.batchId)
         )
@@ -297,11 +301,13 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
   useEffect(() => {
     const map = new Map<string, NotificationItem>();
     [...personalNotifs, ...broadcastNotifs].forEach((n) => map.set(n.id, n));
-    const merged = Array.from(map.values()).sort((a, b) => {
-      const at = (a.createdAt as { seconds?: number })?.seconds || Date.now() / 1000;
-      const bt = (b.createdAt as { seconds?: number })?.seconds || Date.now() / 1000;
-      return bt - at;
-    });
+    const merged = Array.from(map.values())
+      .filter((n) => !n.archived)
+      .sort((a, b) => {
+        const at = (a.createdAt as { seconds?: number })?.seconds || Date.now() / 1000;
+        const bt = (b.createdAt as { seconds?: number })?.seconds || Date.now() / 1000;
+        return bt - at;
+      });
     setNotifications(merged);
   }, [personalNotifs, broadcastNotifs]);
 

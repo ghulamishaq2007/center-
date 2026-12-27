@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Modal } from '../Modal';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import {
   DEFAULT_ROLE_PERMISSIONS,
   PERMISSION_CATALOG,
@@ -832,36 +833,36 @@ export function StaffManagementSection({
       </Modal>
 
       {/* Revoke Access Confirmation Modal */}
-      <Modal
+      <ConfirmActionModal
         open={Boolean(revokeTarget)}
         onClose={() => setRevokeTarget(null)}
-        title="Revoke Staff Access"
+        title="Remove Staff Access Permanently"
         subtitle={revokeTarget ? `${revokeTarget.fullName} · ${revokeTarget.email}` : ''}
-        size="sm"
-      >
-        <div className="space-y-4">
-          <p className="text-sm text-slate-600">
-            This will immediately remove this staff member&apos;s Admin Panel authorization and sign them out of any active session. This action is recorded in the audit log.
+        description={
+          <p>
+            This will permanently remove <strong>{revokeTarget?.fullName}</strong>&apos;s Admin Panel authorization and immediately terminate any active session.
           </p>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setRevokeTarget(null)}
-              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={revokeBusy}
-              onClick={() => void handleConfirmRevoke()}
-              className="px-5 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg"
-            >
-              {revokeBusy ? 'Revoking...' : 'Revoke Access'}
-            </button>
-          </div>
-        </div>
-      </Modal>
+        }
+        impactItems={[
+          'Admin Panel login access will be blocked immediately.',
+          'All historical activity audit logs created by this staff member will be permanently preserved for security auditing.',
+          'Tip: Use Deactivate instead if you may need to reactivate this staff account later.',
+        ]}
+        confirmLabel="Revoke Access"
+        alternativeLabel="Deactivate Instead"
+        onAlternative={
+          revokeTarget && revokeTarget.status === 'active'
+            ? () => {
+                const target = revokeTarget;
+                setRevokeTarget(null);
+                void handleToggleStatus(target);
+              }
+            : undefined
+        }
+        requireText="DELETE"
+        busy={revokeBusy}
+        onConfirm={handleConfirmRevoke}
+      />
     </div>
   );
 }

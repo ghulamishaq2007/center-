@@ -255,6 +255,72 @@ export async function updateAdmissionStatus(params: {
   }
 }
 
+export async function updateAdmissionDetails(params: {
+  admissionId: string;
+  fullName: string;
+  fatherName: string;
+  whatsappNumber: string;
+  education: string;
+  address?: string;
+  status: AdmissionStatus;
+  adminNote?: string;
+}): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'admissions', params.admissionId), {
+      fullName: params.fullName.trim().slice(0, 120),
+      fatherName: params.fatherName.trim().slice(0, 120),
+      whatsappNumber: params.whatsappNumber.trim().slice(0, 24),
+      education: params.education.trim().slice(0, 120),
+      address: (params.address || '').trim().slice(0, 300),
+      status: params.status,
+      adminNote: (params.adminNote || '').trim().slice(0, 500),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `admissions/${params.admissionId}`);
+  }
+}
+
+export async function deleteAdmissionDoc(admissionId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'admissions', admissionId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `admissions/${admissionId}`);
+  }
+}
+
+export async function deleteBatchDoc(batchId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'batches', batchId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `batches/${batchId}`);
+  }
+}
+
+export async function deleteAssignmentDoc(assignmentId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'assignments', assignmentId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `assignments/${assignmentId}`);
+  }
+}
+
+export async function deleteStudentDoc(studentId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'students', studentId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `students/${studentId}`);
+  }
+}
+
+export async function deleteNotificationDoc(notificationId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'notifications', notificationId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `notifications/${notificationId}`);
+  }
+}
+
 export async function loadInstituteSettings(): Promise<InstituteSettings> {
   try {
     const snap = await getDoc(doc(db, 'settings', 'institute'));

@@ -94,7 +94,7 @@
         "days": { "type": "string", "maxLength": 80 },
         "instructor": { "type": "string", "maxLength": 120 },
         "startDate": { "type": "string", "maxLength": 20 },
-        "status": { "type": "string", "enum": ["active", "completed"] },
+        "status": { "type": "string", "enum": ["active", "completed", "archived"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -125,6 +125,8 @@
         "netMonthlyFee": { "type": "number" },
         "photoUrl": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["active", "inactive"] },
+        "deactivatedReason": { "type": "string", "maxLength": 240 },
+        "deactivatedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -185,6 +187,7 @@
         "maxMarks": { "type": "number" },
         "attachmentUrl": { "type": "string", "maxLength": 300 },
         "attachmentName": { "type": "string", "maxLength": 180 },
+        "status": { "type": "string", "enum": ["active", "archived"] },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -329,6 +332,7 @@
         "message": { "type": "string", "maxLength": 600 },
         "type": { "type": "string", "enum": ["payment", "assignment", "fee", "attendance", "general"] },
         "read": { "type": "boolean" },
+        "archived": { "type": "boolean" },
         "relatedId": { "type": "string", "maxLength": 128 },
         "relatedType": { "type": "string", "enum": ["assignment", "fee", "payment", "general"] },
         "createdBy": { "type": "string", "maxLength": 128 },
@@ -442,7 +446,7 @@
         "courseFee": { "type": "number" },
         "education": { "type": "string", "maxLength": 120 },
         "address": { "type": "string", "maxLength": 300 },
-        "status": { "type": "string", "enum": ["pending", "contacted", "approved", "rejected"] },
+        "status": { "type": "string", "enum": ["pending", "contacted", "approved", "rejected", "archived"] },
         "adminNote": { "type": "string", "maxLength": 500 },
         "convertedStudentId": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },

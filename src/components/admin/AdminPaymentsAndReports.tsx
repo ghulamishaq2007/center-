@@ -1,11 +1,14 @@
 import {
+  Archive,
   CheckCircle2,
   Download,
   ExternalLink,
   Eye,
   Printer,
+  RotateCcw,
   Send,
   Settings,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import {
@@ -15,13 +18,15 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { FeeReceiptModal } from '../FeeReceiptModal';
 import { Modal } from '../Modal';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import {
   adminApprovePayment,
   adminRejectPayment,
+  deleteNotificationDoc,
   generateMonthlyFeesForStudents,
   saveInstituteSettings,
   updateStudentFeeRecord,
@@ -708,6 +713,24 @@ export function AdminNotificationsSection({
   const [title, setTitle] = useState('');
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
+  const [showArchivedNotifs, setShowArchivedNotifs] = useState(false);
+  const [deleteNotifTarget, setDeleteNotifTarget] = useState<NotificationItem | null>(null);
+  const [clearOldOpen, setClearOldOpen] = useState(false);
+  const [notifBusy, setNotifBusy] = useState(false);
+
+  const visibleNotifications = useMemo(() => {
+    return notifications.filter((n) => (showArchivedNotifs ? Boolean(n.archived) : !n.archived));
+  }, [notifications, showArchivedNotifs]);
+
+  const oldClearableNotifications = useMemo(() => {
+    const cutoffMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    return notifications.filter((n) => {
+      if (n.type === 'payment') return false; // Never delete important payment audit notifications
+      const ts = n.createdAt as { toMillis?: () => number; seconds?: number } | undefined;
+      const ms = typeof ts?.toMillis === 'function' ? ts.toMillis() : ts?.seconds ? ts.seconds * 1000 : 0;
+      return ms > 0 && ms < cutoffMs;
+    });
+  }, [notifications]);
 
   const selectedStudentOutstanding = (() => {
     if (target === 'ALL') return null;
@@ -972,22 +995,191 @@ export function AdminNotificationsSection({
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-xl p-5">
-        <h3 className="font-display text-base font-bold text-[#0B192C] mb-3">Recent Sent Notifications</h3>
-        <div className="divide-y divide-slate-100">
-          {notifications.slice(0, 10).map((n) => (
-            <div key={n.id} className="py-3 text-sm">
-              <p className="font-semibold text-[#0B192C]">
-                {n.title}{' '}
-                <span className="text-xs font-mono font-normal text-slate-500">
-                  · To: {n.studentId}
-                </span>
-              </p>
-              <p className="text-xs text-slate-600 mt-0.5">{n.message}</p>
-            </div>
-          ))}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="font-display text-base font-bold text-[#0B192C]">
+              {showArchivedNotifs ? 'Archived Announcements' : 'Recent Sent Notifications'} ({visibleNotifications.length})
+            </h3>
+            <p className="text-xs text-slate-500">
+              Payment approval/rejection alerts are permanently protected and cannot be deleted.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowArchivedNotifs((v) => !v)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg"
+            >
+              {showArchivedNotifs ? 'Show Active' : 'Show Archived'}
+            </button>
+            <button
+              type="button"
+              disabled={oldClearableNotifications.length === 0}
+              onClick={() => setClearOldOpen(true)}
+              className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg disabled:opacity-50"
+            >
+              Clear Old (&gt;30d: {oldClearableNotifications.length})
+            </button>
+          </div>
         </div>
+
+        {visibleNotifications.length === 0 ? (
+          <p className="py-6 text-sm text-slate-500 text-center">
+            {showArchivedNotifs ? 'No archived notifications.' : 'No active notifications sent yet.'}
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {visibleNotifications.slice(0, 40).map((n) => (
+              <div key={n.id} className="py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-sm">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="font-semibold text-[#0B192C]">{n.title}</p>
+                    <span className="text-[11px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                      To: {n.studentId}
+                    </span>
+                    <span className="text-[11px] capitalize text-slate-600 bg-blue-50 px-1.5 py-0.5 rounded">
+                      {n.type}
+                    </span>
+                    {n.type === 'payment' && (
+                      <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
+                        Protected Record
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1">{n.message}</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={notifBusy}
+                    onClick={async () => {
+                      setNotifBusy(true);
+                      try {
+                        const nextArchived = !n.archived;
+                        await updateDoc(doc(db, 'notifications', n.id), { archived: nextArchived });
+                        await logStaffActivity(actor, {
+                          action: nextArchived ? 'notification_archived' : 'notification_restored',
+                          targetType: 'notifications',
+                          targetId: n.id,
+                          details: `${nextArchived ? 'Archived' : 'Restored'} notification "${n.title}".`,
+                        });
+                        onToast(nextArchived ? 'Announcement archived.' : 'Announcement restored.');
+                        await onRefresh();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : 'Unable to update notification.');
+                      } finally {
+                        setNotifBusy(false);
+                      }
+                    }}
+                    title={n.archived ? 'Restore notification' : 'Archive announcement'}
+                    className="p-1.5 text-slate-600 hover:text-amber-700 border border-slate-200 hover:bg-amber-50 rounded-lg"
+                  >
+                    {n.archived ? <RotateCcw className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+                  </button>
+                  {n.type !== 'payment' && (
+                    <button
+                      type="button"
+                      disabled={notifBusy}
+                      onClick={() => setDeleteNotifTarget(n)}
+                      title="Delete notification"
+                      className="p-1.5 text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
+
+      {/* Delete Single Notification Modal */}
+      <ConfirmActionModal
+        open={Boolean(deleteNotifTarget)}
+        onClose={() => setDeleteNotifTarget(null)}
+        title="Delete Notification"
+        subtitle={deleteNotifTarget?.title}
+        description={
+          <p>
+            Permanently delete the notification <strong>{deleteNotifTarget?.title}</strong> sent to{' '}
+            <span className="font-mono">{deleteNotifTarget?.studentId}</span>?
+          </p>
+        }
+        impactItems={[
+          'Payment records and security audit logs will NOT be affected.',
+          'Students will no longer see this message in their inbox.',
+        ]}
+        confirmLabel="Delete Notification"
+        busy={notifBusy}
+        onConfirm={async () => {
+          if (!deleteNotifTarget) return;
+          setNotifBusy(true);
+          try {
+            await deleteNotificationDoc(deleteNotifTarget.id);
+            await logStaffActivity(actor, {
+              action: 'notification_deleted',
+              targetType: 'notifications',
+              targetId: deleteNotifTarget.id,
+              details: `Deleted ${deleteNotifTarget.type} notification "${deleteNotifTarget.title}".`,
+            });
+            setDeleteNotifTarget(null);
+            onToast('Notification deleted.');
+            await onRefresh();
+          } catch (err) {
+            onToast(err instanceof Error ? err.message : 'Unable to delete notification.');
+          } finally {
+            setNotifBusy(false);
+          }
+        }}
+      />
+
+      {/* Clear Old Notifications Modal */}
+      <ConfirmActionModal
+        open={clearOldOpen}
+        onClose={() => setClearOldOpen(false)}
+        title="Clear Old Notifications"
+        subtitle="Older than 30 days (payment alerts excluded)"
+        description={
+          <p>
+            This will permanently delete <strong>{oldClearableNotifications.length}</strong> old non-payment notification(s) sent more than 30 days ago.
+          </p>
+        }
+        impactItems={[
+          'Important payment notifications and security audit logs are automatically skipped and preserved.',
+          'Consider archiving important announcements instead of clearing them.',
+        ]}
+        confirmLabel={`Clear ${oldClearableNotifications.length} Old Notification(s)`}
+        requireText="DELETE"
+        busy={notifBusy}
+        onConfirm={async () => {
+          setNotifBusy(true);
+          try {
+            const chunks: NotificationItem[][] = [];
+            for (let i = 0; i < oldClearableNotifications.length; i += 400) {
+              chunks.push(oldClearableNotifications.slice(i, i + 400));
+            }
+            for (const chunk of chunks) {
+              const b = writeBatch(db);
+              chunk.forEach((n) => b.delete(doc(db, 'notifications', n.id)));
+              await b.commit();
+            }
+            await logStaffActivity(actor, {
+              action: 'notifications_cleared',
+              targetType: 'notifications',
+              details: `Cleared ${oldClearableNotifications.length} old non-payment notification(s) older than 30 days.`,
+            });
+            setClearOldOpen(false);
+            onToast(`Cleared ${oldClearableNotifications.length} old notification(s).`);
+            await onRefresh();
+          } catch (err) {
+            onToast(err instanceof Error ? err.message : 'Unable to clear old notifications.');
+          } finally {
+            setNotifBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }
