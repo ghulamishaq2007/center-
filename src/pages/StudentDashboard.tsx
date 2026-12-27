@@ -1,0 +1,1630 @@
+import {
+  Bell,
+  BookOpen,
+  CalendarCheck,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  CreditCard,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  History,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Printer,
+  Upload,
+  User,
+  X,
+} from 'lucide-react';
+import {
+  collection,
+  doc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { BrandMark } from '../components/BrandMark';
+import { FeeReceiptModal } from '../components/FeeReceiptModal';
+import { Modal } from '../components/Modal';
+import { useAuth } from '../context/AuthContext';
+import { OperationType, db, handleFirestoreError, uploadFileSecurely } from '../lib/firebase';
+import { loadInstituteSettings, submitManualPaymentProof } from '../lib/firestoreService';
+import type {
+  AppRoute,
+  Assignment,
+  AttendanceRecord,
+  FeeRecord,
+  InstituteSettings,
+  NotificationItem,
+  Payment,
+  PaymentMethod,
+  Submission,
+} from '../lib/types';
+import {
+  INSTITUTE_NAME,
+  currentDateKey,
+  currentMonthKey,
+  formatMonthLabel,
+  formatPKR,
+  formatTimestamp,
+  getAttendanceStatusMeta,
+  getFeeStatusMeta,
+  getPaymentStatusMeta,
+  isValidHttpOrUploadUrl,
+  maskCnic,
+} from '../lib/utils';
+
+type StudentSection =
+  | 'dashboard'
+  | 'profile'
+  | 'attendance'
+  | 'assignments'
+  | 'fees'
+  | 'payments'
+  | 'notifications';
+
+const NAV_ITEMS: Array<{ id: StudentSection; label: string; icon: typeof LayoutDashboard }> = [
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'profile', label: 'My Profile', icon: User },
+  { id: 'attendance', label: 'Attendance', icon: CalendarCheck },
+  { id: 'assignments', label: 'Assignments', icon: BookOpen },
+  { id: 'fees', label: 'Monthly Fees', icon: CreditCard },
+  { id: 'payments', label: 'Payment History', icon: History },
+  { id: 'notifications', label: 'Notifications', icon: Bell },
+];
+
+export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute) => void }) {
+  const { user, student, signOutUser } = useAuth();
+  const [section, setSection] = useState<StudentSection>('dashboard');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [toast, setToast] = useState('');
+
+  // Data state
+  const [settings, setSettings] = useState<InstituteSettings | null>(null);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [fees, setFees] = useState<FeeRecord[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+
+  // UI state
+  const [selectedMonth, setSelectedMonth] = useState(currentMonthKey());
+  const [showFullCnic, setShowFullCnic] = useState(false);
+  const [receiptFee, setReceiptFee] = useState<FeeRecord | null>(null);
+  const [viewScreenshot, setViewScreenshot] = useState<Payment | null>(null);
+
+  // Manual Payment Modal state
+  const [payFee, setPayFee] = useState<FeeRecord | null>(null);
+  const [payMethod, setPayMethod] = useState<PaymentMethod>('jazzcash');
+  const [payAmount, setPayAmount] = useState('');
+  const [payTxId, setPayTxId] = useState('');
+  const [payDate, setPayDate] = useState(currentDateKey());
+  const [payFile, setPayFile] = useState<File | null>(null);
+  const [payBusy, setPayBusy] = useState(false);
+  const [payError, setPayError] = useState('');
+  const [paySuccess, setPaySuccess] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Assignment Submission Modal state
+  const [submitAssignment, setSubmitAssignment] = useState<Assignment | null>(null);
+  const [submitNotes, setSubmitNotes] = useState('');
+  const [submitFile, setSubmitFile] = useState<File | null>(null);
+  const [submitBusy, setSubmitBusy] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(''), 4000);
+  };
+
+  const loadAll = useCallback(async () => {
+    if (!user || !student) return;
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const uid = user.uid;
+      const [
+        cfg,
+        attSnap,
+        asgSnap,
+        subSnap,
+        feeSnap,
+        paySnap,
+        personalNotifSnap,
+        allNotifSnap,
+      ] = await Promise.all([
+        loadInstituteSettings(),
+        getDocs(query(collection(db, 'attendance'), where('authUid', '==', uid), limit(200))),
+        getDocs(query(collection(db, 'assignments'), limit(100))),
+        getDocs(query(collection(db, 'submissions'), where('authUid', '==', uid), limit(100))),
+        getDocs(query(collection(db, 'feeRecords'), where('authUid', '==', uid), limit(60))),
+        getDocs(query(collection(db, 'payments'), where('authUid', '==', uid), limit(100))),
+        getDocs(query(collection(db, 'notifications'), where('authUid', '==', uid), limit(60))),
+        getDocs(query(collection(db, 'notifications'), where('authUid', '==', 'ALL'), limit(30))),
+      ]);
+
+      setSettings(cfg);
+      const attList = attSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) }))
+        .sort((a, b) => b.date.localeCompare(a.date));
+      setAttendance(attList);
+
+      const allAsg = asgSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Assignment, 'id'>) }))
+        .filter(
+          (a) =>
+            (a.courseId === 'ALL' || a.courseId === student.courseId) &&
+            (a.batchId === 'ALL' || a.batchId === student.batchId)
+        )
+        .sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || ''));
+      setAssignments(allAsg);
+
+      setSubmissions(
+        subSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) }))
+      );
+
+      setFees(
+        feeSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<FeeRecord, 'id'>) }))
+          .sort((a, b) => b.month.localeCompare(a.month))
+      );
+
+      setPayments(
+        paySnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Payment, 'id'>) }))
+          .sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''))
+      );
+
+      const notifMap = new Map<string, NotificationItem>();
+      [...personalNotifSnap.docs, ...allNotifSnap.docs].forEach((d) => {
+        notifMap.set(d.id, { id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) });
+      });
+      const notifList = Array.from(notifMap.values()).sort((a, b) => {
+        const at = (a.createdAt as { seconds?: number })?.seconds || 0;
+        const bt = (b.createdAt as { seconds?: number })?.seconds || 0;
+        return bt - at;
+      });
+      setNotifications(notifList);
+    } catch (err) {
+      setErrorMsg('Unable to load your student records right now. Please refresh.');
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [user, student]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  // Derived KPI metrics
+  const attendanceStats = useMemo(() => {
+    const monthRecords = attendance.filter((r) => r.month === selectedMonth);
+    const total = monthRecords.length;
+    const present = monthRecords.filter((r) => r.status === 'present').length;
+    const late = monthRecords.filter((r) => r.status === 'late').length;
+    const leave = monthRecords.filter((r) => r.status === 'leave').length;
+    const absent = monthRecords.filter((r) => r.status === 'absent').length;
+    const pct = total > 0 ? Math.round(((present + late) / total) * 100) : 0;
+
+    const allTotal = attendance.length;
+    const allPresent = attendance.filter((r) => r.status === 'present' || r.status === 'late').length;
+    const overallPct = allTotal > 0 ? Math.round((allPresent / allTotal) * 100) : 0;
+
+    return { monthRecords, total, present, late, leave, absent, pct, overallPct };
+  }, [attendance, selectedMonth]);
+
+  const submissionByAsg = useMemo(() => {
+    const m = new Map<string, Submission>();
+    submissions.forEach((s) => m.set(s.assignmentId, s));
+    return m;
+  }, [submissions]);
+
+  const pendingAssignmentsCount = useMemo(
+    () => assignments.filter((a) => !submissionByAsg.has(a.id)).length,
+    [assignments, submissionByAsg]
+  );
+
+  const currentFee = useMemo(() => {
+    const thisMonth = fees.find((f) => f.month === currentMonthKey());
+    return thisMonth || fees[0] || null;
+  }, [fees]);
+
+  const unreadCount = useMemo(
+    () => notifications.filter((n) => !n.read && n.authUid !== 'ALL').length,
+    [notifications]
+  );
+
+  // Calendar builder for selectedMonth
+  const calendarDays = useMemo(() => {
+    const [yStr, mStr] = selectedMonth.split('-');
+    const year = Number(yStr);
+    const monthIdx = Number(mStr) - 1;
+    const firstDay = new Date(year, monthIdx, 1).getDay();
+    const totalDays = new Date(year, monthIdx + 1, 0).getDate();
+    const recordMap = new Map<string, AttendanceRecord>();
+    attendanceStats.monthRecords.forEach((r) => recordMap.set(r.date, r));
+    const cells: Array<{ day: number | null; date: string; record?: AttendanceRecord }> = [];
+    for (let i = 0; i < firstDay; i += 1) {
+      cells.push({ day: null, date: `pad-${i}` });
+    }
+    for (let d = 1; d <= totalDays; d += 1) {
+      const dateStr = `${selectedMonth}-${String(d).padStart(2, '0')}`;
+      cells.push({ day: d, date: dateStr, record: recordMap.get(dateStr) });
+    }
+    return cells;
+  }, [selectedMonth, attendanceStats.monthRecords]);
+
+  const handleCopy = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      showToast('Copy unavailable on this browser. Please select and copy manually.');
+    }
+  };
+
+  const openPayModal = (fee: FeeRecord) => {
+    setPayFee(fee);
+    setPayMethod('jazzcash');
+    setPayAmount(String(fee.remainingFee > 0 ? fee.remainingFee : fee.totalFee));
+    setPayTxId('');
+    setPayDate(currentDateKey());
+    setPayFile(null);
+    setPayError('');
+    setPaySuccess('');
+  };
+
+  const handlePaymentSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!payFee || !student || !user) return;
+    setPayError('');
+    setPaySuccess('');
+
+    const amt = Number(payAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setPayError('Please enter a valid payment amount greater than 0.');
+      return;
+    }
+    if (amt > payFee.remainingFee && payFee.remainingFee > 0) {
+      setPayError(`Amount cannot exceed the remaining balance of ${formatPKR(payFee.remainingFee)}.`);
+      return;
+    }
+    if (payTxId.trim().length < 4) {
+      setPayError('Please enter the JazzCash or EasyPaisa Transaction ID.');
+      return;
+    }
+    if (!payFile) {
+      setPayError('Please upload your payment confirmation screenshot (JPG, PNG, or PDF).');
+      return;
+    }
+    if (payFile.size > 5 * 1024 * 1024) {
+      setPayError('Payment screenshot must be 5 MB or smaller.');
+      return;
+    }
+    if (!['image/jpeg', 'image/png', 'application/pdf'].includes(payFile.type)) {
+      setPayError('Only JPG, PNG, and PDF files are allowed for payment proof.');
+      return;
+    }
+
+    setPayBusy(true);
+    try {
+      const uploaded = await uploadFileSecurely(payFile, 'payment_proof');
+      await submitManualPaymentProof({
+        fee: payFee,
+        student,
+        authUid: user.uid,
+        method: payMethod,
+        amount: amt,
+        transactionId: payTxId,
+        paymentDate: payDate,
+        screenshotUrl: uploaded.url,
+        screenshotName: uploaded.name,
+      });
+      setPaySuccess(
+        'Payment proof submitted successfully. Your payment will be reviewed by the admin within 24 hours.'
+      );
+      await loadAll();
+    } catch (err) {
+      setPayError(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit payment proof. Please try again.'
+      );
+    } finally {
+      setPayBusy(false);
+    }
+  };
+
+  const handleAssignmentSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!submitAssignment || !student || !user) return;
+    setSubmitError('');
+    if (!submitFile) {
+      setSubmitError('Please attach your completed assignment file.');
+      return;
+    }
+    if (submitFile.size > 5 * 1024 * 1024) {
+      setSubmitError('File size must be 5 MB or smaller.');
+      return;
+    }
+    setSubmitBusy(true);
+    try {
+      const uploaded = await uploadFileSecurely(submitFile, 'submission');
+      const subId = `${submitAssignment.id}_${student.studentId}`;
+      const existingSub = submissionByAsg.get(submitAssignment.id);
+      if (existingSub) {
+        if (existingSub.status === 'graded') {
+          throw new Error('This assignment has already been graded.');
+        }
+        await updateDoc(doc(db, 'submissions', subId), {
+          fileUrl: uploaded.url,
+          fileName: uploaded.name,
+          notes: submitNotes.trim().slice(0, 600),
+          status: 'submitted',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(doc(db, 'submissions', subId), {
+          assignmentId: submitAssignment.id,
+          assignmentTitle: submitAssignment.title,
+          studentId: student.studentId,
+          authUid: user.uid,
+          studentName: student.fullName,
+          courseId: student.courseId,
+          batchId: student.batchId,
+          fileUrl: uploaded.url,
+          fileName: uploaded.name,
+          notes: submitNotes.trim().slice(0, 600),
+          status: 'submitted',
+          maxMarks: submitAssignment.maxMarks,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setSubmitAssignment(null);
+      setSubmitFile(null);
+      setSubmitNotes('');
+      showToast('Assignment submitted successfully.');
+      await loadAll();
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to upload assignment.');
+    } finally {
+      setSubmitBusy(false);
+    }
+  };
+
+  const markNotificationRead = async (item: NotificationItem) => {
+    if (item.read || item.authUid === 'ALL') return;
+    try {
+      await updateDoc(doc(db, 'notifications', item.id), { read: true });
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === item.id ? { ...n, read: true } : n))
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `notifications/${item.id}`);
+    }
+  };
+
+  const handleLogout = async () => {
+    await signOutUser();
+    onNavigate('home');
+  };
+
+  if (!student) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] p-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-8 max-w-md w-full text-center">
+          <h2 className="font-display text-xl font-bold text-[#0B192C]">
+            Student Profile Not Found
+          </h2>
+          <p className="mt-2 text-sm text-slate-600">
+            No student record is linked to this login. Please contact the institute administration.
+          </p>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="mt-5 px-5 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] rounded-lg"
+          >
+            Back to Home
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const initials = student.fullName
+    .split(' ')
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] flex">
+      {/* Mobile Sidebar Overlay */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-[#06101F]/60 lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-64 bg-[#0B192C] text-white flex flex-col transition-transform duration-200 lg:translate-x-0 lg:static lg:z-auto ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="h-16 px-5 flex items-center justify-between border-b border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandMark className="w-8 h-8 shrink-0" inverted />
+            <span className="font-display text-sm font-extrabold tracking-tight truncate">
+              {INSTITUTE_NAME}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="lg:hidden p-1.5 text-slate-300 hover:text-white"
+            aria-label="Close sidebar"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSection(item.id);
+                  setSidebarOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                  active
+                    ? 'bg-[#1D4ED8] text-white'
+                    : 'text-slate-300 hover:bg-[#102A43] hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </span>
+                {item.id === 'notifications' && unreadCount > 0 && (
+                  <span className="text-xs font-mono bg-blue-500 text-white px-1.5 py-0.5 rounded">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-3 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-300 hover:bg-[#102A43] hover:text-white transition-colors"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Logout</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top bar */}
+        <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className="lg:hidden p-2 text-slate-600 hover:bg-slate-100 rounded-lg"
+              aria-label="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-lg font-bold text-[#0B192C] truncate">
+                {NAV_ITEMS.find((n) => n.id === section)?.label}
+              </h1>
+              <p className="text-xs text-slate-500 font-mono truncate">
+                {student.studentId} · {student.courseName}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSection('notifications')}
+              className="relative p-2 text-slate-600 hover:bg-slate-100 rounded-lg"
+              aria-label="Notifications"
+            >
+              <Bell className="w-5 h-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 text-[10px] font-mono font-semibold text-white bg-[#DC2626] rounded-full flex items-center justify-center">
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSection('profile')}
+              className="flex items-center gap-2.5 pl-1 pr-2 py-1 rounded-lg hover:bg-slate-100 transition-colors"
+            >
+              {isValidHttpOrUploadUrl(student.photoUrl) ? (
+                <img
+                  src={student.photoUrl}
+                  alt={student.fullName}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover border border-slate-200"
+                />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-[#0B192C] text-white text-xs font-bold flex items-center justify-center">
+                  {initials}
+                </div>
+              )}
+              <span className="hidden sm:block text-sm font-medium text-[#0B192C] max-w-[140px] truncate">
+                {student.fullName}
+              </span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+          {toast && (
+            <div className="mb-5 flex items-center gap-2.5 px-4 py-3 text-sm font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{toast}</span>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="mb-5 p-4 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
+              {errorMsg}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[1, 2, 3, 4].map((k) => (
+                <div key={k} className="h-28 bg-white border border-slate-200 rounded-xl animate-pulse" />
+              ))}
+            </div>
+          ) : (
+            <>
+              {/* 1. DASHBOARD OVERVIEW */}
+              {section === 'dashboard' && (
+                <div className="space-y-6 animate-fade-up">
+                  {/* Welcome banner */}
+                  <div className="bg-[#0B192C] text-white rounded-2xl p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+                    <div className="flex items-center gap-4">
+                      {isValidHttpOrUploadUrl(student.photoUrl) ? (
+                        <img
+                          src={student.photoUrl}
+                          alt={student.fullName}
+                          referrerPolicy="no-referrer"
+                          className="w-14 h-14 sm:w-16 sm:h-16 rounded-full object-cover border-2 border-blue-400/50 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#1D4ED8] text-white font-display text-xl font-bold flex items-center justify-center shrink-0">
+                          {initials}
+                        </div>
+                      )}
+                      <div>
+                        <p className="text-xs font-medium text-blue-300">Welcome back</p>
+                        <h2 className="font-display text-xl sm:text-2xl font-bold">
+                          {student.fullName}
+                        </h2>
+                        <p className="mt-1 text-xs sm:text-sm text-slate-300">
+                          <span className="font-mono">{student.studentId}</span> · {student.courseName} · {student.batchName}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-400 flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>{student.classTiming}</span>
+                        </p>
+                      </div>
+                    </div>
+
+                    {currentFee && currentFee.status !== 'paid' && currentFee.status !== 'under_review' && (
+                      <button
+                        type="button"
+                        onClick={() => openPayModal(currentFee)}
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#2563EB] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <CreditCard className="w-4 h-4" />
+                        Pay Monthly Fee
+                      </button>
+                    )}
+                  </div>
+
+                  {/* KPI cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-white border border-slate-200 rounded-xl p-5">
+                      <p className="text-xs font-medium text-slate-500">Attendance Rate</p>
+                      <p className="mt-2 font-mono tabular-nums text-2xl font-semibold text-[#0B192C]">
+                        {attendanceStats.overallPct}%
+                      </p>
+                      <div className="mt-3 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#1D4ED8] rounded-full"
+                          style={{ width: `${attendanceStats.overallPct}%` }}
+                        />
+                      </div>
+                      <p className="mt-2 text-xs text-slate-500">
+                        {attendance.length} recorded sessions
+                      </p>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl p-5">
+                      <p className="text-xs font-medium text-slate-500">Total Assignments</p>
+                      <p className="mt-2 font-mono tabular-nums text-2xl font-semibold text-[#0B192C]">
+                        {assignments.length}
+                      </p>
+                      <p className="mt-2 text-xs text-slate-500">
+                        {submissions.length} submitted so far
+                      </p>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl p-5">
+                      <p className="text-xs font-medium text-slate-500">Pending Assignments</p>
+                      <p className="mt-2 font-mono tabular-nums text-2xl font-semibold text-[#0B192C]">
+                        {pendingAssignmentsCount}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSection('assignments')}
+                        className="mt-2 text-xs font-medium text-[#1D4ED8] hover:underline"
+                      >
+                        View assignments
+                      </button>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl p-5">
+                      <p className="text-xs font-medium text-slate-500">Monthly Fee Status</p>
+                      {currentFee ? (
+                        <>
+                          <p className={`mt-2 text-base font-bold ${getFeeStatusMeta(currentFee.status).text}`}>
+                            {getFeeStatusMeta(currentFee.status).label}
+                          </p>
+                          <p className="mt-1 font-mono tabular-nums text-xs text-slate-600">
+                            {currentFee.monthLabel} · Bal: {formatPKR(currentFee.remainingFee)}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setSection('fees')}
+                            className="mt-2 text-xs font-medium text-[#1D4ED8] hover:underline"
+                          >
+                            Manage fees
+                          </button>
+                        </>
+                      ) : (
+                        <p className="mt-2 text-sm text-slate-600">No voucher issued yet</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Two-column summary */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    {/* Recent Notifications */}
+                    <section className="bg-white border border-slate-200 rounded-xl p-5">
+                      <div className="flex items-center justify-between mb-4">
+                        <h3 className="font-display text-base font-bold text-[#0B192C]">
+                          Recent Notifications
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setSection('notifications')}
+                          className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                        >
+                          See all
+                        </button>
+                      </div>
+                      {notifications.length === 0 ? (
+                        <p className="text-sm text-slate-500 py-4">No notifications yet.</p>
+                      ) : (
+                        <div className="divide-y divide-slate-100">
+                          {notifications.slice(0, 4).map((n) => (
+                            <div key={n.id} className="py-3">
+                              <p className="text-sm font-semibold text-[#0B192C]">{n.title}</p>
+                              <p className="text-xs text-slate-600 mt-0.5 line-clamp-2">{n.message}</p>
+                              <p className="text-[11px] text-slate-400 mt-1">{formatTimestamp(n.createdAt)}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Upcoming Assignments */}
+                    <section className="bg-white border border-slate-200 rounded-xl p-5">
+                      <div className="flex items-center justify-between mb-4">
+                        <h3 className="font-display text-base font-bold text-[#0B192C]">
+                          Active Assignments
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setSection('assignments')}
+                          className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                        >
+                          See all
+                        </button>
+                      </div>
+                      {assignments.length === 0 ? (
+                        <p className="text-sm text-slate-500 py-4">No assignments posted yet.</p>
+                      ) : (
+                        <div className="divide-y divide-slate-100">
+                          {assignments.slice(0, 4).map((a) => {
+                            const sub = submissionByAsg.get(a.id);
+                            return (
+                              <div key={a.id} className="py-3 flex items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <p className="text-sm font-semibold text-[#0B192C] truncate">{a.title}</p>
+                                  <p className="text-xs text-slate-500">
+                                    Due: {a.dueDate} · {a.maxMarks} marks
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-xs font-medium px-2 py-1 rounded shrink-0 ${
+                                    sub?.status === 'graded'
+                                      ? 'bg-emerald-50 text-emerald-800'
+                                      : sub
+                                      ? 'bg-blue-50 text-blue-800'
+                                      : 'bg-orange-50 text-orange-800'
+                                  }`}
+                                >
+                                  {sub?.status === 'graded'
+                                    ? `${sub.marks}/${a.maxMarks}`
+                                    : sub
+                                    ? 'Submitted'
+                                    : 'Pending'}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                </div>
+              )}
+
+              {/* 2. MY PROFILE */}
+              {section === 'profile' && (
+                <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 animate-fade-up">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-5 pb-6 border-b border-slate-200">
+                    {isValidHttpOrUploadUrl(student.photoUrl) ? (
+                      <img
+                        src={student.photoUrl}
+                        alt={student.fullName}
+                        referrerPolicy="no-referrer"
+                        className="w-20 h-20 rounded-full object-cover border border-slate-200"
+                      />
+                    ) : (
+                      <div className="w-20 h-20 rounded-full bg-[#0B192C] text-white font-display text-2xl font-bold flex items-center justify-center">
+                        {initials}
+                      </div>
+                    )}
+                    <div>
+                      <h2 className="font-display text-2xl font-bold text-[#0B192C]">
+                        {student.fullName}
+                      </h2>
+                      <p className="text-sm text-slate-600 font-mono mt-0.5">{student.studentId}</p>
+                      <p className="mt-1 text-xs font-medium text-emerald-800">
+                        Account Status: {student.status === 'active' ? 'Active' : 'Inactive'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <dl className="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-5 text-sm">
+                    {[
+                      { label: 'Full Name', value: student.fullName },
+                      { label: 'Father Name', value: student.fatherName },
+                      { label: 'Student ID', value: student.studentId, mono: true },
+                      { label: 'Phone Number', value: student.phone, mono: true },
+                      { label: 'Course Name', value: student.courseName },
+                      { label: 'Batch', value: student.batchName },
+                      { label: 'Admission Date', value: student.admissionDate, mono: true },
+                      { label: 'Class Timing', value: student.classTiming },
+                      { label: 'Monthly Fee (after discount)', value: formatPKR(student.netMonthlyFee), mono: true },
+                    ].map((f) => (
+                      <div key={f.label}>
+                        <dt className="text-xs font-medium text-slate-500">{f.label}</dt>
+                        <dd className={`mt-1 font-medium text-[#0B192C] ${f.mono ? 'font-mono tabular-nums' : ''}`}>
+                          {f.value}
+                        </dd>
+                      </div>
+                    ))}
+                    <div>
+                      <dt className="text-xs font-medium text-slate-500">CNIC / B-Form</dt>
+                      <dd className="mt-1 flex items-center gap-2 font-mono font-medium text-[#0B192C]">
+                        <span>{showFullCnic ? student.cnic : maskCnic(student.cnic)}</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowFullCnic((v) => !v)}
+                          className="p-1 text-slate-500 hover:text-[#1D4ED8]"
+                          aria-label={showFullCnic ? 'Mask CNIC' : 'Show CNIC'}
+                        >
+                          {showFullCnic ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <p className="mt-8 pt-5 border-t border-slate-100 text-xs text-slate-500">
+                    Official student information can only be edited by the {INSTITUTE_NAME} administrator. Contact admissions if any detail requires correction.
+                  </p>
+                </div>
+              )}
+
+              {/* 3. ATTENDANCE */}
+              {section === 'attendance' && (
+                <div className="space-y-6 animate-fade-up">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-xl font-bold text-[#0B192C]">
+                        Attendance Record
+                      </h2>
+                      <p className="text-sm text-slate-600">
+                        Daily and monthly summary for {formatMonthLabel(selectedMonth)}.
+                      </p>
+                    </div>
+                    <input
+                      type="month"
+                      value={selectedMonth}
+                      onChange={(e) => setSelectedMonth(e.target.value)}
+                      className="px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg font-mono"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+                    {[
+                      { label: 'Monthly %', value: `${attendanceStats.pct}%`, cls: 'text-[#1D4ED8]' },
+                      { label: 'Present', value: attendanceStats.present, cls: 'text-emerald-700' },
+                      { label: 'Absent', value: attendanceStats.absent, cls: 'text-red-700' },
+                      { label: 'Leave', value: attendanceStats.leave, cls: 'text-blue-700' },
+                      { label: 'Late', value: attendanceStats.late, cls: 'text-amber-700' },
+                    ].map((s) => (
+                      <div key={s.label} className="bg-white border border-slate-200 rounded-xl p-4">
+                        <p className="text-xs text-slate-500">{s.label}</p>
+                        <p className={`mt-1 font-mono tabular-nums text-2xl font-semibold ${s.cls}`}>
+                          {s.value}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Monthly Calendar */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-5">
+                    <h3 className="font-display text-base font-bold text-[#0B192C] mb-4">
+                      {formatMonthLabel(selectedMonth)} Calendar
+                    </h3>
+                    <div className="grid grid-cols-7 gap-1.5 text-center text-xs font-medium text-slate-500 mb-2">
+                      {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
+                        <div key={d} className="py-1">{d}</div>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {calendarDays.map((cell) => {
+                        if (cell.day === null) {
+                          return <div key={cell.date} className="aspect-square" />;
+                        }
+                        const meta = cell.record ? getAttendanceStatusMeta(cell.record.status) : null;
+                        return (
+                          <div
+                            key={cell.date}
+                            title={cell.record ? `${cell.date}: ${meta?.label}${cell.record.note ? ` — ${cell.record.note}` : ''}` : cell.date}
+                            className={`aspect-square rounded-lg border flex flex-col items-center justify-center text-xs ${
+                              meta
+                                ? `${meta.bg} ${meta.text} border-slate-200`
+                                : 'bg-slate-50 text-slate-500 border-slate-100'
+                            }`}
+                          >
+                            <span className="font-mono font-semibold">{cell.day}</span>
+                            {meta && <span className="text-[10px] font-semibold mt-0.5">{meta.short}</span>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Daily Log */}
+                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-5 py-4 border-b border-slate-200">
+                      <h3 className="font-display text-base font-bold text-[#0B192C]">Daily Log</h3>
+                    </div>
+                    {attendanceStats.monthRecords.length === 0 ? (
+                      <p className="p-6 text-sm text-slate-500">No attendance marked for this month.</p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
+                            <tr>
+                              <th className="px-5 py-3 font-medium">Date</th>
+                              <th className="px-5 py-3 font-medium">Status</th>
+                              <th className="px-5 py-3 font-medium">Note</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {attendanceStats.monthRecords.map((r) => {
+                              const meta = getAttendanceStatusMeta(r.status);
+                              return (
+                                <tr key={r.id}>
+                                  <td className="px-5 py-3 font-mono text-[#0B192C]">{r.date}</td>
+                                  <td className="px-5 py-3">
+                                    <span className={`text-xs font-semibold px-2 py-0.5 rounded ${meta.bg} ${meta.text}`}>
+                                      {meta.label}
+                                    </span>
+                                  </td>
+                                  <td className="px-5 py-3 text-slate-600">{r.note || '—'}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* 4. ASSIGNMENTS */}
+              {section === 'assignments' && (
+                <div className="space-y-4 animate-fade-up">
+                  {assignments.length === 0 ? (
+                    <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+                      <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
+                      <h3 className="mt-3 font-display text-base font-bold text-[#0B192C]">
+                        No Assignments Yet
+                      </h3>
+                      <p className="mt-1 text-sm text-slate-500">
+                        Assignments published for {student.courseName} will appear here.
+                      </p>
+                    </div>
+                  ) : (
+                    assignments.map((a) => {
+                      const sub = submissionByAsg.get(a.id);
+                      return (
+                        <article key={a.id} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div>
+                              <p className="text-xs text-slate-500 font-medium">
+                                {a.courseName} · {a.batchName} · Due {a.dueDate}
+                              </p>
+                              <h3 className="mt-1 font-display text-lg font-bold text-[#0B192C]">
+                                {a.title}
+                              </h3>
+                            </div>
+                            <span
+                              className={`text-xs font-semibold px-2.5 py-1 rounded-md self-start whitespace-nowrap shrink-0 ${
+                                sub?.status === 'graded'
+                                  ? 'bg-emerald-50 text-emerald-800'
+                                  : sub
+                                  ? 'bg-blue-50 text-blue-800'
+                                  : 'bg-orange-50 text-orange-800'
+                              }`}
+                            >
+                              {sub?.status === 'graded'
+                                ? `Graded: ${sub.marks}/${a.maxMarks}`
+                                : sub
+                                ? 'Submitted'
+                                : 'Pending Submission'}
+                            </span>
+                          </div>
+
+                          <p className="mt-3 text-sm text-slate-600 whitespace-pre-line">
+                            {a.description}
+                          </p>
+
+                          {sub?.feedback && (
+                            <div className="mt-4 p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-sm">
+                              <p className="text-xs font-semibold text-[#0B192C]">Instructor Feedback</p>
+                              <p className="mt-1 text-slate-700">{sub.feedback}</p>
+                            </div>
+                          )}
+
+                          <div className="mt-5 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-3">
+                              {isValidHttpOrUploadUrl(a.attachmentUrl) && (
+                                <a
+                                  href={a.attachmentUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0B192C] border border-slate-300 hover:bg-slate-50 rounded-lg"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  Download File
+                                </a>
+                              )}
+                              {sub && isValidHttpOrUploadUrl(sub.fileUrl) && (
+                                <a
+                                  href={sub.fileUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8] hover:underline"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  Your Upload: {sub.fileName}
+                                </a>
+                              )}
+                            </div>
+
+                            {sub?.status !== 'graded' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSubmitAssignment(a);
+                                  setSubmitNotes(sub?.notes || '');
+                                  setSubmitFile(null);
+                                  setSubmitError('');
+                                }}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+                              >
+                                <Upload className="w-3.5 h-3.5" />
+                                {sub ? 'Replace Submission' : 'Upload Assignment'}
+                              </button>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {/* 5. MONTHLY FEES */}
+              {section === 'fees' && (
+                <div className="space-y-5 animate-fade-up">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-xl font-bold text-[#0B192C]">
+                        Monthly Fees
+                      </h2>
+                      <p className="text-sm text-slate-600">
+                        Partial payments are supported. Remaining Fee = Total Fee - Approved Payments.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Status Color Legend */}
+                  <div className="flex flex-wrap gap-3 text-xs font-medium">
+                    <span className="px-2.5 py-1 rounded bg-red-50 text-red-800 border border-red-200">Unpaid</span>
+                    <span className="px-2.5 py-1 rounded bg-orange-50 text-orange-800 border border-orange-200">Partially Paid</span>
+                    <span className="px-2.5 py-1 rounded bg-blue-50 text-blue-800 border border-blue-200">Payment Under Review</span>
+                    <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">Fully Paid</span>
+                  </div>
+
+                  {fees.length === 0 ? (
+                    <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+                      <CreditCard className="w-8 h-8 text-slate-400 mx-auto" />
+                      <h3 className="mt-3 font-display text-base font-bold text-[#0B192C]">
+                        No Fee Vouchers Issued Yet
+                      </h3>
+                      <p className="mt-1 text-sm text-slate-500">
+                        Once the administrator generates monthly fee vouchers, they will appear here.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {fees.map((fee) => {
+                        const meta = getFeeStatusMeta(fee.status);
+                        return (
+                          <div
+                            key={fee.id}
+                            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                              <div>
+                                <h3 className="font-display text-lg font-bold text-[#0B192C]">
+                                  {fee.monthLabel}
+                                </h3>
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                  Due Date: <span className="font-mono">{fee.dueDate}</span>
+                                  {fee.scholarshipNote ? ` · ${fee.scholarshipNote}` : ''}
+                                </p>
+                              </div>
+                              <span
+                                className={`self-start px-3 py-1 rounded-md border text-xs font-semibold ${meta.bg} ${meta.text} ${meta.border}`}
+                              >
+                                {meta.label}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-4">
+                              <div>
+                                <p className="text-xs text-slate-500">Base Fee</p>
+                                <p className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-[#0B192C]">
+                                  {formatPKR(fee.baseFee)}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-xs text-slate-500">Discount</p>
+                                <p className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-emerald-700">
+                                  -{formatPKR(fee.discount)}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-xs text-slate-500">Approved Paid</p>
+                                <p className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-emerald-800">
+                                  {formatPKR(fee.approvedPaid)}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-xs text-slate-500">Remaining Fee</p>
+                                <p className="mt-0.5 font-mono tabular-nums text-base font-bold text-[#0B192C]">
+                                  {formatPKR(fee.remainingFee)}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-end gap-3">
+                              <button
+                                type="button"
+                                onClick={() => setReceiptFee(fee)}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-[#0B192C] border border-slate-300 hover:bg-slate-50 rounded-lg"
+                              >
+                                <Printer className="w-4 h-4" />
+                                Print Receipt
+                              </button>
+                              {fee.status !== 'paid' && fee.remainingFee > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => openPayModal(fee)}
+                                  className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+                                >
+                                  <CreditCard className="w-4 h-4" />
+                                  Pay Fees
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 6. PAYMENT HISTORY */}
+              {section === 'payments' && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden animate-fade-up">
+                  <div className="px-5 py-4 border-b border-slate-200">
+                    <h2 className="font-display text-lg font-bold text-[#0B192C]">
+                      Payment History
+                    </h2>
+                  </div>
+                  {payments.length === 0 ? (
+                    <p className="p-8 text-sm text-slate-500 text-center">
+                      No payment proofs submitted yet.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
+                          <tr>
+                            <th className="px-5 py-3 font-medium">Month</th>
+                            <th className="px-5 py-3 font-medium">Method</th>
+                            <th className="px-5 py-3 font-medium">Transaction ID</th>
+                            <th className="px-5 py-3 font-medium text-right">Amount</th>
+                            <th className="px-5 py-3 font-medium">Status</th>
+                            <th className="px-5 py-3 font-medium">Proof</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {payments.map((p) => {
+                            const meta = getPaymentStatusMeta(p.status);
+                            return (
+                              <tr key={p.id}>
+                                <td className="px-5 py-3.5 text-[#0B192C] font-medium">
+                                  {p.monthLabel}
+                                  <div className="text-xs text-slate-500 font-mono">{p.paymentDate}</div>
+                                </td>
+                                <td className="px-5 py-3.5 text-slate-700">
+                                  {p.method === 'jazzcash' ? 'JazzCash' : 'EasyPaisa'}
+                                </td>
+                                <td className="px-5 py-3.5 font-mono text-xs text-[#0B192C]">
+                                  {p.transactionId}
+                                </td>
+                                <td className="px-5 py-3.5 text-right font-mono tabular-nums font-semibold text-[#0B192C]">
+                                  {formatPKR(p.amount)}
+                                </td>
+                                <td className="px-5 py-3.5">
+                                  <span className={`text-xs font-semibold px-2 py-1 rounded ${meta.bg} ${meta.text}`}>
+                                    {meta.label}
+                                  </span>
+                                  {p.rejectionReason && (
+                                    <p className="mt-1 text-xs text-red-700 max-w-xs">
+                                      {p.rejectionReason}
+                                    </p>
+                                  )}
+                                </td>
+                                <td className="px-5 py-3.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setViewScreenshot(p)}
+                                    className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                                  >
+                                    View
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 7. NOTIFICATIONS */}
+              {section === 'notifications' && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden animate-fade-up">
+                  <div className="px-5 py-4 border-b border-slate-200">
+                    <h2 className="font-display text-lg font-bold text-[#0B192C]">
+                      Notifications
+                    </h2>
+                  </div>
+                  {notifications.length === 0 ? (
+                    <p className="p-8 text-sm text-slate-500 text-center">
+                      No notifications at this time.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {notifications.map((n) => (
+                        <div
+                          key={n.id}
+                          className={`p-5 flex items-start justify-between gap-4 ${
+                            !n.read && n.authUid !== 'ALL' ? 'bg-blue-50/50' : ''
+                          }`}
+                        >
+                          <div>
+                            <p className="text-sm font-bold text-[#0B192C]">{n.title}</p>
+                            <p className="mt-1 text-sm text-slate-600">{n.message}</p>
+                            <p className="mt-1.5 text-xs text-slate-400">
+                              {formatTimestamp(n.createdAt)} · {n.type}
+                            </p>
+                          </div>
+                          {!n.read && n.authUid !== 'ALL' && (
+                            <button
+                              type="button"
+                              onClick={() => markNotificationRead(n)}
+                              className="text-xs font-medium text-[#1D4ED8] hover:underline shrink-0"
+                            >
+                              Mark read
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* MANUAL PAYMENT MODAL */}
+      <Modal
+        open={Boolean(payFee)}
+        onClose={() => setPayFee(null)}
+        title="Submit Manual Fee Payment"
+        subtitle={payFee ? `${payFee.monthLabel} · Remaining Balance: ${formatPKR(payFee.remainingFee)}` : ''}
+        size="lg"
+      >
+        {payFee && (
+          paySuccess ? (
+            <div className="py-6 text-center space-y-4">
+              <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <h3 className="font-display text-lg font-bold text-[#0B192C]">
+                Proof Submitted
+              </h3>
+              <p className="text-sm text-slate-700 max-w-md mx-auto leading-relaxed">
+                {paySuccess}
+              </p>
+              <button
+                type="button"
+                onClick={() => setPayFee(null)}
+                className="px-6 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+              >
+                Done
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handlePaymentSubmit} className="space-y-5">
+              {/* Payment Method Selector */}
+              <div className="grid grid-cols-2 gap-3">
+                {(['jazzcash', 'easypaisa'] as PaymentMethod[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setPayMethod(m)}
+                    className={`p-3.5 rounded-xl border text-left transition-colors ${
+                      payMethod === m
+                        ? 'border-[#1D4ED8] bg-blue-50'
+                        : 'border-slate-200 bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <p className="font-display text-sm font-bold text-[#0B192C]">
+                      {m === 'jazzcash' ? 'JazzCash' : 'EasyPaisa'}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">Manual mobile transfer</p>
+                  </button>
+                ))}
+              </div>
+
+              {/* Dynamic Institute Account Info (configurable in Admin Settings) */}
+              <div className="p-4 bg-[#0B192C] text-white rounded-xl space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs text-blue-300">Account Title</p>
+                    <p className="text-sm font-semibold">
+                      {payMethod === 'jazzcash'
+                        ? settings?.jazzCashTitle || 'Not configured yet'
+                        : settings?.easyPaisaTitle || 'Not configured yet'}
+                    </p>
+                  </div>
+                  <div className="sm:text-right">
+                    <p className="text-xs text-blue-300">Amount to Pay</p>
+                    <p className="font-mono tabular-nums text-base font-bold">
+                      {formatPKR(Number(payAmount) || payFee.remainingFee)}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-3 border-t border-slate-700">
+                  <div>
+                    <p className="text-xs text-blue-300">
+                      {payMethod === 'jazzcash' ? 'JazzCash Account Number' : 'EasyPaisa Account Number'}
+                    </p>
+                    <p className="font-mono text-lg font-semibold tracking-wide">
+                      {payMethod === 'jazzcash'
+                        ? settings?.jazzCashNumber || 'Contact Admin'
+                        : settings?.easyPaisaNumber || 'Contact Admin'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopy(
+                        payMethod === 'jazzcash'
+                          ? settings?.jazzCashNumber || ''
+                          : settings?.easyPaisaNumber || '',
+                        payMethod
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0B192C] bg-white hover:bg-slate-100 rounded-lg shrink-0"
+                  >
+                    {copiedKey === payMethod ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedKey === payMethod ? 'Copied' : 'Copy Number'}
+                  </button>
+                </div>
+              </div>
+
+              {settings?.paymentInstructions && (
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {settings.paymentInstructions}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                    Amount Paid (PKR)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={payFee.remainingFee > 0 ? payFee.remainingFee : payFee.totalFee}
+                    required
+                    value={payAmount}
+                    onChange={(e) => setPayAmount(e.target.value)}
+                    className="w-full px-3.5 py-2.5 font-mono text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                    Payment Date
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={payDate}
+                    onChange={(e) => setPayDate(e.target.value)}
+                    className="w-full px-3.5 py-2.5 font-mono text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                  Transaction ID (TID)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={payTxId}
+                  onChange={(e) => setPayTxId(e.target.value)}
+                  placeholder="Enter exact TID from SMS / receipt"
+                  className="w-full px-3.5 py-2.5 font-mono text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                  Upload Payment Screenshot (JPG, PNG, or PDF · max 5 MB)
+                </label>
+                <label className="flex flex-col items-center justify-center gap-2 px-4 py-5 border-2 border-dashed border-slate-300 rounded-xl hover:border-[#1D4ED8] hover:bg-blue-50/40 cursor-pointer transition-colors">
+                  <Upload className="w-5 h-5 text-[#1D4ED8]" />
+                  <span className="text-sm font-medium text-[#0B192C]">
+                    {payFile ? payFile.name : 'Choose Screenshot File'}
+                  </span>
+                  <span className="text-xs text-slate-500">
+                    JPG, PNG, or PDF receipt image
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,application/pdf"
+                    className="hidden"
+                    onChange={(e) => setPayFile(e.target.files?.[0] || null)}
+                  />
+                </label>
+              </div>
+
+              {payError && (
+                <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
+                  {payError}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setPayFee(null)}
+                  className="px-4 py-2.5 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={payBusy}
+                  className="px-5 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                >
+                  {payBusy ? 'Submitting...' : 'Submit Payment Proof'}
+                </button>
+              </div>
+            </form>
+          )
+        )}
+      </Modal>
+
+      {/* ASSIGNMENT SUBMISSION MODAL */}
+      <Modal
+        open={Boolean(submitAssignment)}
+        onClose={() => setSubmitAssignment(null)}
+        title="Upload Completed Assignment"
+        subtitle={submitAssignment?.title}
+        size="md"
+      >
+        <form onSubmit={handleAssignmentSubmit} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+              Assignment File (PDF, JPG, PNG, DOC, DOCX · max 5 MB)
+            </label>
+            <input
+              type="file"
+              accept=".pdf,.jpg,.jpeg,.png,.doc,.docx"
+              onChange={(e) => setSubmitFile(e.target.files?.[0] || null)}
+              className="w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-[#1D4ED8] hover:file:bg-blue-100"
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+              Notes (optional)
+            </label>
+            <textarea
+              rows={3}
+              value={submitNotes}
+              onChange={(e) => setSubmitNotes(e.target.value)}
+              placeholder="Add comments or notes for your instructor"
+              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+            />
+          </div>
+          {submitError && (
+            <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
+              {submitError}
+            </div>
+          )}
+          <div className="flex justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setSubmitAssignment(null)}
+              className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitBusy}
+              className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+            >
+              {submitBusy ? 'Uploading...' : 'Submit Assignment'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* SCREENSHOT PREVIEW */}
+      <Modal
+        open={Boolean(viewScreenshot)}
+        onClose={() => setViewScreenshot(null)}
+        title="Payment Proof Screenshot"
+        subtitle={viewScreenshot ? `TID: ${viewScreenshot.transactionId} · ${formatPKR(viewScreenshot.amount)}` : ''}
+        size="lg"
+      >
+        {viewScreenshot && (
+          <div className="space-y-4">
+            {viewScreenshot.screenshotUrl.toLowerCase().endsWith('.pdf') ? (
+              <iframe
+                src={viewScreenshot.screenshotUrl}
+                title="Payment PDF Proof"
+                className="w-full h-[500px] border border-slate-200 rounded-lg"
+              />
+            ) : (
+              <img
+                src={viewScreenshot.screenshotUrl}
+                alt="Payment screenshot proof"
+                referrerPolicy="no-referrer"
+                className="max-h-[520px] mx-auto rounded-lg border border-slate-200"
+              />
+            )}
+            <div className="flex justify-end">
+              <a
+                href={viewScreenshot.screenshotUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-[#1D4ED8] border border-slate-200 rounded-lg hover:bg-slate-50"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Open Full File
+              </a>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* PRINTABLE FEE RECEIPT */}
+      <FeeReceiptModal
+        open={Boolean(receiptFee)}
+        onClose={() => setReceiptFee(null)}
+        fee={receiptFee}
+        student={student}
+        payments={payments}
+        contactPhone={settings?.contactPhone}
+        contactEmail={settings?.contactEmail}
+      />
+    </div>
+  );
+}

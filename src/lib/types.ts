@@ -1,0 +1,230 @@
+export interface AdminUser {
+  uid: string;
+  email: string;
+  name: string;
+  role: 'super_admin' | 'admin';
+  createdAt?: unknown;
+}
+
+export interface InstituteSettings {
+  instituteName: string;
+  motto: string;
+  defaultMonthlyFee: number;
+  dueDayOfMonth: number;
+  jazzCashTitle: string;
+  jazzCashNumber: string;
+  easyPaisaTitle: string;
+  easyPaisaNumber: string;
+  paymentInstructions?: string;
+  contactPhone: string;
+  contactEmail: string;
+  address?: string;
+  studentIdPrefix?: string;
+  updatedAt?: unknown;
+}
+
+export interface PublicInfo {
+  instituteName: string;
+  motto: string;
+  contactPhone: string;
+  contactEmail: string;
+  address?: string;
+  supportHours?: string;
+  updatedAt?: unknown;
+}
+
+export interface Course {
+  id: string;
+  title: string;
+  code: string;
+  category?: string;
+  duration: string;
+  schedule?: string;
+  description: string;
+  defaultFee: number;
+  imageUrl?: string;
+  status: 'active' | 'archived';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Batch {
+  id: string;
+  name: string;
+  courseId: string;
+  courseName: string;
+  timing: string;
+  days?: string;
+  instructor?: string;
+  startDate?: string;
+  status: 'active' | 'completed';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Student {
+  id: string;
+  studentId: string;
+  authUid: string;
+  fullName: string;
+  fatherName: string;
+  cnic: string;
+  cnicDigits: string;
+  loginEmail?: string;
+  phone: string;
+  courseId: string;
+  courseName: string;
+  batchId: string;
+  batchName: string;
+  classTiming: string;
+  admissionDate: string;
+  monthlyFee: number;
+  discount: number;
+  scholarshipNote?: string;
+  netMonthlyFee: number;
+  photoUrl?: string;
+  status: 'active' | 'inactive';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type AttendanceStatus = 'present' | 'absent' | 'leave' | 'late';
+
+export interface AttendanceRecord {
+  id: string;
+  studentId: string;
+  authUid: string;
+  studentName: string;
+  courseId?: string;
+  batchId?: string;
+  date: string;
+  month: string;
+  status: AttendanceStatus;
+  note?: string;
+  markedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Assignment {
+  id: string;
+  title: string;
+  description: string;
+  courseId: string;
+  courseName: string;
+  batchId: string;
+  batchName: string;
+  dueDate: string;
+  maxMarks: number;
+  attachmentUrl?: string;
+  attachmentName?: string;
+  createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type SubmissionStatus = 'submitted' | 'graded' | 'resubmit';
+
+export interface Submission {
+  id: string;
+  assignmentId: string;
+  assignmentTitle: string;
+  studentId: string;
+  authUid: string;
+  studentName: string;
+  courseId?: string;
+  batchId?: string;
+  fileUrl: string;
+  fileName: string;
+  notes?: string;
+  status: SubmissionStatus;
+  marks?: number;
+  maxMarks: number;
+  feedback?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type FeeStatus = 'unpaid' | 'partially_paid' | 'under_review' | 'paid';
+
+export interface FeeRecord {
+  id: string;
+  studentId: string;
+  authUid: string;
+  studentName: string;
+  courseName?: string;
+  batchName?: string;
+  month: string;
+  year: number;
+  monthLabel: string;
+  baseFee: number;
+  discount: number;
+  scholarshipNote?: string;
+  totalFee: number;
+  approvedPaid: number;
+  remainingFee: number;
+  dueDate: string;
+  status: FeeStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type PaymentMethod = 'jazzcash' | 'easypaisa';
+export type PaymentStatus = 'under_review' | 'approved' | 'rejected';
+
+export interface Payment {
+  id: string;
+  feeId: string;
+  studentId: string;
+  authUid: string;
+  studentName: string;
+  courseName: string;
+  month: string;
+  monthLabel: string;
+  method: PaymentMethod;
+  amount: number;
+  transactionId: string;
+  transactionIdKey: string;
+  paymentDate: string;
+  screenshotUrl: string;
+  screenshotName: string;
+  status: PaymentStatus;
+  rejectionReason: string;
+  reviewedBy: string;
+  reviewedAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface NotificationItem {
+  id: string;
+  studentId: string;
+  authUid: string;
+  title: string;
+  message: string;
+  type: 'payment' | 'assignment' | 'fee' | 'attendance' | 'general';
+  read: boolean;
+  createdBy: string;
+  createdAt?: unknown;
+}
+
+export interface PasswordResetRequest {
+  id: string;
+  cnic: string;
+  phone?: string;
+  note?: string;
+  status: 'pending' | 'resolved';
+  createdAt?: unknown;
+}
+
+export interface ContactMessage {
+  id: string;
+  name: string;
+  phone: string;
+  email?: string;
+  message: string;
+  status: 'new' | 'replied';
+  createdAt?: unknown;
+}
+
+export type AppRoute = 'home' | 'student-login' | 'admin-login' | 'student-dashboard' | 'admin-dashboard';

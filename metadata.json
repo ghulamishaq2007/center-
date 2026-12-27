@@ -1,0 +1,6 @@
+{
+  "name": "LEARN & EARN HUB",
+  "description": "Student Management System for LEARN & EARN HUB — First Choice For Online Education Anywhere. Manage students, attendance, assignments, monthly fees, and manual JazzCash/EasyPaisa payment verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

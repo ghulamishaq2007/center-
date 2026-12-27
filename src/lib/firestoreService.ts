@@ -1,0 +1,517 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { OperationType, db, handleFirestoreError } from './firebase';
+import type {
+  Course,
+  FeeRecord,
+  InstituteSettings,
+  Payment,
+  PaymentMethod,
+  PublicInfo,
+  Student,
+} from './types';
+import {
+  CAMPUS_IMAGE,
+  COURSE_IMAGES,
+  INSTITUTE_MOTTO,
+  INSTITUTE_NAME,
+  buildDueDate,
+  formatMonthLabel,
+  generateDocId,
+  normalizeTxKey,
+} from './utils';
+
+export const DEFAULT_SETTINGS: InstituteSettings = {
+  instituteName: INSTITUTE_NAME,
+  motto: INSTITUTE_MOTTO,
+  defaultMonthlyFee: 2000,
+  dueDayOfMonth: 10,
+  jazzCashTitle: 'LEARN & EARN HUB',
+  jazzCashNumber: 'Configure in Settings',
+  easyPaisaTitle: 'LEARN & EARN HUB',
+  easyPaisaNumber: 'Configure in Settings',
+  paymentInstructions:
+    'Send your exact monthly fee via JazzCash or EasyPaisa. Keep the confirmation screenshot showing the Transaction ID and submit it below for admin verification within 24 hours.',
+  contactPhone: '+92 300 0000000',
+  contactEmail: 'admissions@learnandearnhub.pk',
+  address: 'Online Campus — Nationwide, Pakistan',
+  studentIdPrefix: 'LEH',
+};
+
+export async function loadPublicInfo(): Promise<PublicInfo | null> {
+  try {
+    const snap = await getDoc(doc(db, 'publicInfo', 'institute'));
+    return snap.exists() ? (snap.data() as PublicInfo) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadPublicCourses(): Promise<Course[]> {
+  try {
+    const q = query(collection(db, 'courses'), where('status', '==', 'active'), limit(24));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function loadInstituteSettings(): Promise<InstituteSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'institute'));
+    if (snap.exists()) {
+      return { ...DEFAULT_SETTINGS, ...(snap.data() as Partial<InstituteSettings>) };
+    }
+    return DEFAULT_SETTINGS;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'settings/institute');
+  }
+}
+
+export async function saveInstituteSettings(settings: InstituteSettings): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'settings', 'institute'), {
+      instituteName: settings.instituteName.trim().slice(0, 120),
+      motto: settings.motto.trim().slice(0, 200),
+      defaultMonthlyFee: Math.max(0, Math.round(Number(settings.defaultMonthlyFee) || 2000)),
+      dueDayOfMonth: Math.max(1, Math.min(28, Math.round(Number(settings.dueDayOfMonth) || 10))),
+      jazzCashTitle: settings.jazzCashTitle.trim().slice(0, 120),
+      jazzCashNumber: settings.jazzCashNumber.trim().slice(0, 40),
+      easyPaisaTitle: settings.easyPaisaTitle.trim().slice(0, 120),
+      easyPaisaNumber: settings.easyPaisaNumber.trim().slice(0, 40),
+      paymentInstructions: (settings.paymentInstructions || '').trim().slice(0, 600),
+      contactPhone: settings.contactPhone.trim().slice(0, 40),
+      contactEmail: settings.contactEmail.trim().slice(0, 160),
+      address: (settings.address || '').trim().slice(0, 240),
+      studentIdPrefix: (settings.studentIdPrefix || 'LEH').trim().toUpperCase().slice(0, 16),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'publicInfo', 'institute'), {
+      instituteName: settings.instituteName.trim().slice(0, 120),
+      motto: settings.motto.trim().slice(0, 200),
+      contactPhone: settings.contactPhone.trim().slice(0, 40),
+      contactEmail: settings.contactEmail.trim().slice(0, 160),
+      address: (settings.address || '').trim().slice(0, 240),
+      supportHours: 'Mon – Sat, 9:00 AM – 8:00 PM PKT',
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'settings/institute');
+  }
+}
+
+// One-time starter courses setup triggered explicitly by admin
+export async function seedStarterCourses(): Promise<void> {
+  const starter: Array<Omit<Course, 'id' | 'createdAt' | 'updatedAt'>> = [
+    {
+      title: 'Full-Stack Web Development',
+      code: 'WEB-101',
+      category: 'Software Engineering',
+      duration: '6 Months',
+      schedule: 'Mon – Thu · 8:00 PM PKT',
+      description: 'Build responsive websites and full-stack web applications with HTML, CSS, JavaScript, React, and cloud databases.',
+      defaultFee: 2000,
+      imageUrl: COURSE_IMAGES.web,
+      status: 'active',
+    },
+    {
+      title: 'Graphic Design & Branding',
+      code: 'GRD-102',
+      category: 'Design & Media',
+      duration: '4 Months',
+      schedule: 'Tue – Fri · 6:00 PM PKT',
+      description: 'Master typography, logo systems, social media campaigns, Adobe Photoshop, Illustrator, and freelance client workflows.',
+      defaultFee: 2000,
+      imageUrl: COURSE_IMAGES.design,
+      status: 'active',
+    },
+    {
+      title: 'Digital Marketing & Freelancing',
+      code: 'MKT-103',
+      category: 'Business Growth',
+      duration: '3 Months',
+      schedule: 'Mon – Wed · 7:00 PM PKT',
+      description: 'Learn SEO, Meta and Google ads, content planning, analytics reporting, and winning international freelance contracts.',
+      defaultFee: 2000,
+      imageUrl: COURSE_IMAGES.marketing,
+      status: 'active',
+    },
+    {
+      title: 'Office Management & E-Commerce',
+      code: 'ECM-104',
+      category: 'Productivity',
+      duration: '3 Months',
+      schedule: 'Sat – Sun · 4:00 PM PKT',
+      description: 'Practical training in Excel dashboards, Word/PowerPoint documentation, Shopify store setup, and online order operations.',
+      defaultFee: 2000,
+      imageUrl: CAMPUS_IMAGE,
+      status: 'active',
+    },
+  ];
+
+  try {
+    const batch = writeBatch(db);
+    for (const c of starter) {
+      const id = c.code.toLowerCase();
+      batch.set(doc(db, 'courses', id), {
+        ...c,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'courses');
+  }
+}
+
+export async function generateMonthlyFeesForStudents(
+  students: Student[],
+  monthKey: string,
+  dueDay: number
+): Promise<{ created: number; skipped: number }> {
+  let created = 0;
+  let skipped = 0;
+  const year = Number(monthKey.split('-')[0]) || new Date().getFullYear();
+  const monthLabel = formatMonthLabel(monthKey);
+  const dueDate = buildDueDate(monthKey, dueDay);
+
+  try {
+    // Load existing fee records for this month once to avoid duplicates
+    const existingSnap = await getDocs(
+      query(collection(db, 'feeRecords'), where('month', '==', monthKey), limit(500))
+    );
+    const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+
+    const batch = writeBatch(db);
+    for (const s of students) {
+      if (s.status !== 'active') continue;
+      const feeId = `${s.studentId}_${monthKey}`;
+      if (existingIds.has(feeId)) {
+        skipped += 1;
+        continue;
+      }
+      const totalFee = Math.max(0, s.monthlyFee - s.discount);
+      batch.set(doc(db, 'feeRecords', feeId), {
+        studentId: s.studentId,
+        authUid: s.authUid || '',
+        studentName: s.fullName,
+        courseName: s.courseName,
+        batchName: s.batchName,
+        month: monthKey,
+        year,
+        monthLabel,
+        baseFee: s.monthlyFee,
+        discount: s.discount,
+        scholarshipNote: s.scholarshipNote || '',
+        totalFee,
+        approvedPaid: 0,
+        remainingFee: totalFee,
+        dueDate,
+        status: totalFee === 0 ? 'paid' : 'unpaid',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      created += 1;
+    }
+    if (created > 0) {
+      await batch.commit();
+    }
+    return { created, skipped };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'feeRecords');
+  }
+}
+
+export async function submitManualPaymentProof(params: {
+  fee: FeeRecord;
+  student: Student;
+  authUid: string;
+  method: PaymentMethod;
+  amount: number;
+  transactionId: string;
+  paymentDate: string;
+  screenshotUrl: string;
+  screenshotName: string;
+}): Promise<void> {
+  const txKey = normalizeTxKey(params.transactionId);
+  if (txKey.length < 4) {
+    throw new Error('Please enter a valid Transaction ID (at least 4 characters).');
+  }
+  if (!Number.isFinite(params.amount) || params.amount <= 0) {
+    throw new Error('Payment amount must be greater than zero.');
+  }
+
+  // Pre-check duplicate transaction ID for clear user feedback before atomic batch
+  try {
+    const existingLock = await getDoc(doc(db, 'transactionIds', txKey));
+    if (existingLock.exists()) {
+      throw new Error(
+        `Transaction ID "${params.transactionId.trim()}" has already been submitted. Duplicate transaction IDs are not allowed.`
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('already been submitted')) {
+      throw err;
+    }
+  }
+
+  const paymentId = generateDocId('pay');
+
+  try {
+    const batch = writeBatch(db);
+
+    // 1. Atomic transaction ID lock (fails if already exists)
+    batch.set(doc(db, 'transactionIds', txKey), {
+      transactionId: params.transactionId.trim().slice(0, 64),
+      paymentId,
+      studentId: params.student.studentId,
+      authUid: params.authUid,
+      createdAt: serverTimestamp(),
+    });
+
+    // 2. Payment proof strictly in under_review state (never auto-approved)
+    batch.set(doc(db, 'payments', paymentId), {
+      feeId: params.fee.id,
+      studentId: params.student.studentId,
+      authUid: params.authUid,
+      studentName: params.student.fullName,
+      courseName: params.student.courseName,
+      month: params.fee.month,
+      monthLabel: params.fee.monthLabel,
+      method: params.method,
+      amount: Math.round(params.amount),
+      transactionId: params.transactionId.trim().slice(0, 64),
+      transactionIdKey: txKey,
+      paymentDate: params.paymentDate,
+      screenshotUrl: params.screenshotUrl,
+      screenshotName: params.screenshotName.slice(0, 180),
+      status: 'under_review',
+      rejectionReason: '',
+      reviewedBy: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    // 3. Mark fee status as under_review
+    batch.update(doc(db, 'feeRecords', params.fee.id), {
+      status: 'under_review',
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('already-exists')) {
+      throw new Error('This Transaction ID has already been used for another payment.');
+    }
+    handleFirestoreError(err, OperationType.WRITE, 'payments');
+  }
+}
+
+export async function adminApprovePayment(params: {
+  payment: Payment;
+  adminUid: string;
+}): Promise<void> {
+  const { payment, adminUid } = params;
+  if (payment.status !== 'under_review') {
+    throw new Error('This payment has already been reviewed and cannot be approved again.');
+  }
+
+  try {
+    const feeRef = doc(db, 'feeRecords', payment.feeId);
+    const feeSnap = await getDoc(feeRef);
+    if (!feeSnap.exists()) {
+      throw new Error('Associated monthly fee record was not found.');
+    }
+    const fee = feeSnap.data() as Omit<FeeRecord, 'id'>;
+    const newApprovedPaid = Math.round(fee.approvedPaid + payment.amount);
+    const newRemaining = Math.max(0, Math.round(fee.totalFee - newApprovedPaid));
+    const newStatus =
+      newRemaining === 0
+        ? 'paid'
+        : newApprovedPaid > 0
+        ? 'partially_paid'
+        : 'unpaid';
+
+    const notifId = generateDocId('ntf');
+    const batch = writeBatch(db);
+
+    batch.update(doc(db, 'payments', payment.id), {
+      status: 'approved',
+      rejectionReason: '',
+      reviewedBy: adminUid,
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.update(feeRef, {
+      approvedPaid: newApprovedPaid,
+      remainingFee: newRemaining,
+      status: newStatus,
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'notifications', notifId), {
+      studentId: payment.studentId,
+      authUid: payment.authUid,
+      title: 'Fee Payment Approved',
+      message: `Your payment of Rs. ${payment.amount.toLocaleString('en-PK')} (${payment.method === 'jazzcash' ? 'JazzCash' : 'EasyPaisa'}, TID: ${payment.transactionId}) for ${payment.monthLabel} has been approved. Remaining balance: Rs. ${newRemaining.toLocaleString('en-PK')}.`,
+      type: 'payment',
+      read: false,
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `payments/${payment.id}`);
+  }
+}
+
+export async function adminRejectPayment(params: {
+  payment: Payment;
+  adminUid: string;
+  reason: string;
+}): Promise<void> {
+  const { payment, adminUid, reason } = params;
+  if (payment.status !== 'under_review') {
+    throw new Error('This payment has already been reviewed.');
+  }
+  const cleanReason = reason.trim().slice(0, 400);
+  if (cleanReason.length < 3) {
+    throw new Error('Please provide a clear rejection reason for the student.');
+  }
+
+  try {
+    const feeRef = doc(db, 'feeRecords', payment.feeId);
+    const feeSnap = await getDoc(feeRef);
+    const fee = feeSnap.exists() ? (feeSnap.data() as Omit<FeeRecord, 'id'>) : null;
+    const restoredStatus = fee
+      ? fee.remainingFee === 0
+        ? 'paid'
+        : fee.approvedPaid > 0
+        ? 'partially_paid'
+        : 'unpaid'
+      : 'unpaid';
+
+    const notifId = generateDocId('ntf');
+    const batch = writeBatch(db);
+
+    batch.update(doc(db, 'payments', payment.id), {
+      status: 'rejected',
+      rejectionReason: cleanReason,
+      reviewedBy: adminUid,
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (fee) {
+      batch.update(feeRef, {
+        status: restoredStatus,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'notifications', notifId), {
+      studentId: payment.studentId,
+      authUid: payment.authUid,
+      title: 'Payment Proof Rejected',
+      message: `Your payment submission (TID: ${payment.transactionId}) for ${payment.monthLabel} was rejected. Reason: ${cleanReason}`,
+      type: 'payment',
+      read: false,
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `payments/${payment.id}`);
+  }
+}
+
+export async function createContactInquiry(input: {
+  name: string;
+  phone: string;
+  email?: string;
+  message: string;
+}): Promise<void> {
+  const id = generateDocId('msg');
+  try {
+    await setDoc(doc(db, 'contactMessages', id), {
+      name: input.name.trim().slice(0, 120),
+      phone: input.phone.trim().slice(0, 24),
+      email: (input.email || '').trim().slice(0, 160),
+      message: input.message.trim().slice(0, 1000),
+      status: 'new',
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'contactMessages');
+  }
+}
+
+export async function createPasswordResetRequest(input: {
+  cnic: string;
+  phone?: string;
+  note?: string;
+}): Promise<void> {
+  const id = generateDocId('rst');
+  try {
+    await setDoc(doc(db, 'passwordResetRequests', id), {
+      cnic: input.cnic.trim().slice(0, 20),
+      phone: (input.phone || '').trim().slice(0, 24),
+      note: (input.note || '').trim().slice(0, 300),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'passwordResetRequests');
+  }
+}
+
+export async function updateStudentFeeRecord(params: {
+  feeId: string;
+  baseFee: number;
+  discount: number;
+  scholarshipNote: string;
+  approvedPaid: number;
+  dueDate: string;
+}): Promise<void> {
+  const totalFee = Math.max(0, Math.round(params.baseFee - params.discount));
+  const remainingFee = Math.max(0, Math.round(totalFee - params.approvedPaid));
+  const status =
+    remainingFee === 0
+      ? 'paid'
+      : params.approvedPaid > 0
+      ? 'partially_paid'
+      : 'unpaid';
+  try {
+    await updateDoc(doc(db, 'feeRecords', params.feeId), {
+      baseFee: Math.round(params.baseFee),
+      discount: Math.round(params.discount),
+      scholarshipNote: params.scholarshipNote.trim().slice(0, 200),
+      totalFee,
+      approvedPaid: Math.round(params.approvedPaid),
+      remainingFee,
+      dueDate: params.dueDate,
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `feeRecords/${params.feeId}`);
+  }
+}

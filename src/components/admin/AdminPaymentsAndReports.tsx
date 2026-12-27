@@ -1,0 +1,1177 @@
+import {
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Eye,
+  Printer,
+  Send,
+  Settings,
+  XCircle,
+} from 'lucide-react';
+import {
+  doc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { useState, type FormEvent } from 'react';
+import { FeeReceiptModal } from '../FeeReceiptModal';
+import { Modal } from '../Modal';
+import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
+import {
+  adminApprovePayment,
+  adminRejectPayment,
+  generateMonthlyFeesForStudents,
+  saveInstituteSettings,
+  updateStudentFeeRecord,
+} from '../../lib/firestoreService';
+import type {
+  AttendanceRecord,
+  ContactMessage,
+  FeeRecord,
+  FeeStatus,
+  InstituteSettings,
+  NotificationItem,
+  PasswordResetRequest,
+  Payment,
+  Student,
+} from '../../lib/types';
+import {
+  downloadCSV,
+  formatMonthLabel,
+  formatPKR,
+  formatTimestamp,
+  generateDocId,
+  getFeeStatusMeta,
+  getPaymentStatusMeta,
+} from '../../lib/utils';
+
+export function FeesManagementSection({
+  fees,
+  students,
+  payments,
+  settings,
+  selectedMonth,
+  onChangeMonth,
+  onRefresh,
+  onToast,
+}: {
+  fees: FeeRecord[];
+  students: Student[];
+  payments: Payment[];
+  settings: InstituteSettings;
+  selectedMonth: string;
+  onChangeMonth: (m: string) => void;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [statusFilter, setStatusFilter] = useState<'all' | FeeStatus>('all');
+  const [generating, setGenerating] = useState(false);
+  const [editingFee, setEditingFee] = useState<FeeRecord | null>(null);
+  const [receiptFee, setReceiptFee] = useState<FeeRecord | null>(null);
+  const [editBaseFee, setEditBaseFee] = useState('');
+  const [editDiscount, setEditDiscount] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [editPaid, setEditPaid] = useState('');
+  const [editDueDate, setEditDueDate] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const monthFees = fees
+    .filter((f) => f.month === selectedMonth)
+    .filter((f) => statusFilter === 'all' || f.status === statusFilter);
+
+  const handleGenerate = async () => {
+    setGenerating(true);
+    try {
+      const res = await generateMonthlyFeesForStudents(
+        students,
+        selectedMonth,
+        settings.dueDayOfMonth || 10
+      );
+      onToast(
+        `Generated ${res.created} fee vouchers for ${formatMonthLabel(selectedMonth)} (${res.skipped} already existed).`
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to generate monthly fees.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const openEdit = (f: FeeRecord) => {
+    setEditingFee(f);
+    setEditBaseFee(String(f.baseFee));
+    setEditDiscount(String(f.discount));
+    setEditNote(f.scholarshipNote || '');
+    setEditPaid(String(f.approvedPaid));
+    setEditDueDate(f.dueDate);
+  };
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingFee) return;
+    setSavingEdit(true);
+    try {
+      await updateStudentFeeRecord({
+        feeId: editingFee.id,
+        baseFee: Number(editBaseFee) || 0,
+        discount: Number(editDiscount) || 0,
+        scholarshipNote: editNote,
+        approvedPaid: Number(editPaid) || 0,
+        dueDate: editDueDate,
+      });
+      setEditingFee(null);
+      onToast('Student monthly fee record updated.');
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to update fee record.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5 animate-fade-up">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h2 className="font-display text-xl font-bold text-[#0B192C]">
+            Monthly Fees Management
+          </h2>
+          <p className="text-sm text-slate-600">
+            Generate vouchers for {formatMonthLabel(selectedMonth)} or customize individual fees, scholarships, and waivers.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="month"
+            value={selectedMonth}
+            onChange={(e) => onChangeMonth(e.target.value)}
+            className="px-3.5 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+          />
+          <button
+            type="button"
+            disabled={generating}
+            onClick={handleGenerate}
+            className="px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg whitespace-nowrap"
+          >
+            {generating ? 'Generating...' : 'Generate Monthly Fees'}
+          </button>
+        </div>
+      </div>
+
+      {/* Interactive Filter Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-lg w-fit">
+        {(
+          [
+            { id: 'all', label: 'All' },
+            { id: 'unpaid', label: 'Unpaid' },
+            { id: 'partially_paid', label: 'Partially Paid' },
+            { id: 'under_review', label: 'Under Review' },
+            { id: 'paid', label: 'Fully Paid' },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setStatusFilter(tab.id)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+              statusFilter === tab.id
+                ? 'bg-white text-[#0B192C] shadow-sm'
+                : 'text-slate-600 hover:text-[#0B192C]'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        {monthFees.length === 0 ? (
+          <p className="p-8 text-sm text-slate-500 text-center">
+            No fee records match this filter for {formatMonthLabel(selectedMonth)}. Click &ldquo;Generate Monthly Fees&rdquo; to issue vouchers for all active students.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Student</th>
+                  <th className="px-4 py-3 font-medium text-right">Base Fee</th>
+                  <th className="px-4 py-3 font-medium text-right">Discount</th>
+                  <th className="px-4 py-3 font-medium text-right">Total</th>
+                  <th className="px-4 py-3 font-medium text-right">Paid</th>
+                  <th className="px-4 py-3 font-medium text-right">Remaining</th>
+                  <th className="px-4 py-3 font-medium">Status</th>
+                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {monthFees.map((f) => {
+                  const meta = getFeeStatusMeta(f.status);
+                  return (
+                    <tr key={f.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-[#0B192C]">{f.studentName}</p>
+                        <p className="text-xs font-mono text-slate-500">{f.studentId}</p>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums">{formatPKR(f.baseFee)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-emerald-700">
+                        {f.discount > 0 ? `-${formatPKR(f.discount)}` : '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-medium">{formatPKR(f.totalFee)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-emerald-800">{formatPKR(f.approvedPaid)}</td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums font-bold text-[#0B192C]">{formatPKR(f.remainingFee)}</td>
+                      <td className="px-4 py-3">
+                        <span className={`text-xs font-semibold px-2 py-1 rounded border whitespace-nowrap ${meta.bg} ${meta.text} ${meta.border}`}>
+                          {meta.label}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(f)}
+                          className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReceiptFee(f)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#0B192C]"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          Receipt
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Edit Fee Modal */}
+      <Modal
+        open={Boolean(editingFee)}
+        onClose={() => setEditingFee(null)}
+        title="Adjust Student Fee & Scholarship"
+        subtitle={editingFee ? `${editingFee.studentName} · ${editingFee.monthLabel}` : ''}
+        size="md"
+      >
+        <form onSubmit={handleSaveEdit} className="space-y-4">
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">Base Fee (PKR)</label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={editBaseFee}
+                onChange={(e) => setEditBaseFee(e.target.value)}
+                className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">Discount / Waiver (PKR)</label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={editDiscount}
+                onChange={(e) => setEditDiscount(e.target.value)}
+                className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-[#0B192C] mb-1">Scholarship / Note</label>
+            <input
+              type="text"
+              value={editNote}
+              onChange={(e) => setEditNote(e.target.value)}
+              placeholder="e.g., Merit Scholarship 25%"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">Approved Paid (PKR)</label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={editPaid}
+                onChange={(e) => setEditPaid(e.target.value)}
+                className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">Due Date</label>
+              <input
+                type="date"
+                required
+                value={editDueDate}
+                onChange={(e) => setEditDueDate(e.target.value)}
+                className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 font-mono">
+            Auto-calculated Remaining Fee:{' '}
+            {formatPKR(Math.max(0, (Number(editBaseFee) || 0) - (Number(editDiscount) || 0) - (Number(editPaid) || 0)))}
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setEditingFee(null)}
+              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingEdit}
+              className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+            >
+              {savingEdit ? 'Saving...' : 'Save Fee Record'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <FeeReceiptModal
+        open={Boolean(receiptFee)}
+        onClose={() => setReceiptFee(null)}
+        fee={receiptFee}
+        student={students.find((s) => s.studentId === receiptFee?.studentId) || null}
+        payments={payments}
+        contactPhone={settings.contactPhone}
+        contactEmail={settings.contactEmail}
+      />
+    </div>
+  );
+}
+
+export function PaymentVerificationSection({
+  payments,
+  adminUid,
+  onRefresh,
+  onToast,
+}: {
+  payments: Payment[];
+  adminUid: string;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [filter, setFilter] = useState<'all' | 'under_review' | 'approved' | 'rejected'>('under_review');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [previewPayment, setPreviewPayment] = useState<Payment | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<Payment | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+
+  const filtered = payments.filter((p) => filter === 'all' || p.status === filter);
+
+  const handleApprove = async (p: Payment) => {
+    setBusyId(p.id);
+    try {
+      await adminApprovePayment({ payment: p, adminUid });
+      onToast(`Payment of ${formatPKR(p.amount)} from ${p.studentName} approved and fee balance updated.`);
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to approve payment.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleReject = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget) return;
+    setBusyId(rejectTarget.id);
+    try {
+      await adminRejectPayment({ payment: rejectTarget, adminUid, reason: rejectReason });
+      setRejectTarget(null);
+      setRejectReason('');
+      onToast('Payment rejected and student notified.');
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to reject payment.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5 animate-fade-up">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-xl font-bold text-[#0B192C]">
+            Payment Verification Queue
+          </h2>
+          <p className="text-sm text-slate-600">
+            Review manual JazzCash and EasyPaisa screenshots before approving balances. Duplicate Transaction IDs are blocked automatically.
+          </p>
+        </div>
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+          {(['under_review', 'approved', 'rejected', 'all'] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setFilter(t)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                filter === t ? 'bg-white text-[#0B192C] shadow-sm' : 'text-slate-600 hover:text-[#0B192C]'
+              }`}
+            >
+              {t === 'under_review' ? 'Pending' : t === 'approved' ? 'Approved' : t === 'rejected' ? 'Rejected' : 'All'}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        {filtered.length === 0 ? (
+          <p className="p-8 text-sm text-slate-500 text-center">
+            No payment submissions in this view.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Student</th>
+                  <th className="px-4 py-3 font-medium">Course / Month</th>
+                  <th className="px-4 py-3 font-medium">Method &amp; TID</th>
+                  <th className="px-4 py-3 font-medium text-right">Amount</th>
+                  <th className="px-4 py-3 font-medium">Date</th>
+                  <th className="px-4 py-3 font-medium">Status</th>
+                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((p) => {
+                  const meta = getPaymentStatusMeta(p.status);
+                  return (
+                    <tr key={p.id}>
+                      <td className="px-4 py-3.5">
+                        <p className="font-semibold text-[#0B192C]">{p.studentName}</p>
+                        <p className="text-xs font-mono text-slate-500">{p.studentId}</p>
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <p className="text-slate-800">{p.courseName}</p>
+                        <p className="text-xs text-slate-500">{p.monthLabel}</p>
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <p className="font-medium text-slate-800">
+                          {p.method === 'jazzcash' ? 'JazzCash' : 'EasyPaisa'}
+                        </p>
+                        <p className="text-xs font-mono text-[#0B192C]">{p.transactionId}</p>
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono tabular-nums font-bold text-[#0B192C]">
+                        {formatPKR(p.amount)}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-xs text-slate-600">
+                        {p.paymentDate || formatTimestamp(p.createdAt)}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <span className={`text-xs font-semibold px-2 py-1 rounded ${meta.bg} ${meta.text}`}>
+                          {meta.label}
+                        </span>
+                        {p.rejectionReason && (
+                          <p className="text-xs text-red-700 mt-1 max-w-[200px]">{p.rejectionReason}</p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPayment(p)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0B192C] border border-slate-300 hover:bg-slate-50 rounded-md"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            View
+                          </button>
+                          {p.status === 'under_review' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busyId === p.id}
+                                onClick={() => handleApprove(p)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === p.id}
+                                onClick={() => {
+                                  setRejectTarget(p);
+                                  setRejectReason('');
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* View Screenshot Modal */}
+      <Modal
+        open={Boolean(previewPayment)}
+        onClose={() => setPreviewPayment(null)}
+        title="Payment Proof Screenshot"
+        subtitle={
+          previewPayment
+            ? `${previewPayment.studentName} · ${previewPayment.method.toUpperCase()} TID: ${previewPayment.transactionId} · ${formatPKR(previewPayment.amount)}`
+            : ''
+        }
+        size="lg"
+      >
+        {previewPayment && (
+          <div className="space-y-4">
+            {previewPayment.screenshotUrl.toLowerCase().endsWith('.pdf') ? (
+              <iframe
+                src={previewPayment.screenshotUrl}
+                title="Payment Proof PDF"
+                className="w-full h-[500px] border border-slate-200 rounded-lg"
+              />
+            ) : (
+              <img
+                src={previewPayment.screenshotUrl}
+                alt="Student payment screenshot"
+                referrerPolicy="no-referrer"
+                className="max-h-[520px] mx-auto rounded-lg border border-slate-200"
+              />
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <a
+                href={previewPayment.screenshotUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-[#1D4ED8] hover:underline"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Open original file
+              </a>
+              {previewPayment.status === 'under_review' && (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = previewPayment;
+                      setPreviewPayment(null);
+                      setRejectTarget(target);
+                    }}
+                    className="px-4 py-2 text-sm font-semibold text-red-700 border border-red-200 rounded-lg hover:bg-red-50"
+                  >
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = previewPayment;
+                      setPreviewPayment(null);
+                      void handleApprove(target);
+                    }}
+                    className="px-4 py-2 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                  >
+                    Approve Payment
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Reject Reason Modal */}
+      <Modal
+        open={Boolean(rejectTarget)}
+        onClose={() => setRejectTarget(null)}
+        title="Reject Payment Proof"
+        subtitle={rejectTarget ? `${rejectTarget.studentName} · TID: ${rejectTarget.transactionId}` : ''}
+        size="sm"
+      >
+        <form onSubmit={handleReject} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+              Rejection Reason (sent to student)
+            </label>
+            <textarea
+              rows={3}
+              required
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="e.g., Screenshot is unclear or Transaction ID could not be verified."
+              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setRejectTarget(null)}
+              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={Boolean(busyId)}
+              className="px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
+            >
+              Confirm Rejection
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}
+
+export function AdminNotificationsSection({
+  students,
+  notifications,
+  resetRequests,
+  contactMessages,
+  adminUid,
+  onRefresh,
+  onToast,
+}: {
+  students: Student[];
+  notifications: NotificationItem[];
+  resetRequests: PasswordResetRequest[];
+  contactMessages: ContactMessage[];
+  adminUid: string;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [target, setTarget] = useState('ALL');
+  const [type, setType] = useState<'general' | 'fee' | 'assignment' | 'attendance' | 'payment'>('general');
+  const [title, setTitle] = useState('');
+  const [message, setMessage] = useState('');
+  const [sending, setSending] = useState(false);
+
+  const handleSend = async (e: FormEvent) => {
+    e.preventDefault();
+    setSending(true);
+    try {
+      const selectedStudent = students.find((s) => s.studentId === target);
+      const id = generateDocId('ntf');
+      await setDoc(doc(db, 'notifications', id), {
+        studentId: target === 'ALL' ? 'ALL' : target,
+        authUid: target === 'ALL' ? 'ALL' : selectedStudent?.authUid || 'UNLINKED',
+        title: title.trim().slice(0, 140),
+        message: message.trim().slice(0, 600),
+        type,
+        read: false,
+        createdBy: adminUid,
+        createdAt: serverTimestamp(),
+      });
+      setTitle('');
+      setMessage('');
+      onToast('Notification sent successfully.');
+      await onRefresh();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'notifications');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const resolveReset = async (r: PasswordResetRequest) => {
+    await updateDoc(doc(db, 'passwordResetRequests', r.id), { status: 'resolved' });
+    onToast('Password reset request marked resolved.');
+    await onRefresh();
+  };
+
+  const markMessageReplied = async (m: ContactMessage) => {
+    await updateDoc(doc(db, 'contactMessages', m.id), { status: 'replied' });
+    onToast('Inquiry marked as replied.');
+    await onRefresh();
+  };
+
+  return (
+    <div className="space-y-6 animate-fade-up">
+      <form onSubmit={handleSend} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <h2 className="font-display text-lg font-bold text-[#0B192C]">Send Notification</h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Recipient</label>
+            <select
+              value={target}
+              onChange={(e) => setTarget(e.target.value)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="ALL">All Students (Broadcast)</option>
+              {students.map((s) => (
+                <option key={s.id} value={s.studentId}>
+                  {s.fullName} ({s.studentId})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Category</label>
+            <select
+              value={type}
+              onChange={(e) => setType(e.target.value as typeof type)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="general">General Announcement</option>
+              <option value="fee">Fee Reminder</option>
+              <option value="assignment">Assignment Notice</option>
+              <option value="attendance">Attendance Notice</option>
+              <option value="payment">Payment Update</option>
+            </select>
+          </div>
+        </div>
+        <input
+          type="text"
+          required
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="Notification title"
+          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+        />
+        <textarea
+          rows={3}
+          required
+          value={message}
+          onChange={(e) => setMessage(e.target.value)}
+          placeholder="Write your announcement or message..."
+          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+        />
+        <button
+          type="submit"
+          disabled={sending}
+          className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+        >
+          <Send className="w-4 h-4" />
+          {sending ? 'Sending...' : 'Send Notification'}
+        </button>
+      </form>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <h3 className="font-display text-base font-bold text-[#0B192C] mb-3">
+            Password Reset Requests ({resetRequests.filter((r) => r.status === 'pending').length} pending)
+          </h3>
+          {resetRequests.length === 0 ? (
+            <p className="text-sm text-slate-500">No password reset requests.</p>
+          ) : (
+            <div className="divide-y divide-slate-100 text-sm">
+              {resetRequests.map((r) => (
+                <div key={r.id} className="py-3 flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-mono font-semibold text-[#0B192C]">{r.cnic}</p>
+                    <p className="text-xs text-slate-600">{r.phone || '—'} · {r.note || 'No note'}</p>
+                  </div>
+                  {r.status === 'pending' ? (
+                    <button
+                      type="button"
+                      onClick={() => resolveReset(r)}
+                      className="text-xs font-medium text-[#1D4ED8] hover:underline shrink-0"
+                    >
+                      Mark Resolved
+                    </button>
+                  ) : (
+                    <span className="text-xs text-emerald-700 font-medium">Resolved</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <h3 className="font-display text-base font-bold text-[#0B192C] mb-3">
+            Homepage Inquiries ({contactMessages.filter((m) => m.status === 'new').length} new)
+          </h3>
+          {contactMessages.length === 0 ? (
+            <p className="text-sm text-slate-500">No contact inquiries yet.</p>
+          ) : (
+            <div className="divide-y divide-slate-100 text-sm">
+              {contactMessages.map((m) => (
+                <div key={m.id} className="py-3 flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-semibold text-[#0B192C]">{m.name} · <span className="font-mono text-xs">{m.phone}</span></p>
+                    <p className="text-xs text-slate-600 mt-0.5">{m.message}</p>
+                  </div>
+                  {m.status === 'new' ? (
+                    <button
+                      type="button"
+                      onClick={() => markMessageReplied(m)}
+                      className="text-xs font-medium text-[#1D4ED8] hover:underline shrink-0"
+                    >
+                      Mark Replied
+                    </button>
+                  ) : (
+                    <span className="text-xs text-emerald-700 font-medium">Replied</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <h3 className="font-display text-base font-bold text-[#0B192C] mb-3">Recent Sent Notifications</h3>
+        <div className="divide-y divide-slate-100">
+          {notifications.slice(0, 10).map((n) => (
+            <div key={n.id} className="py-3 text-sm">
+              <p className="font-semibold text-[#0B192C]">
+                {n.title}{' '}
+                <span className="text-xs font-mono font-normal text-slate-500">
+                  · To: {n.studentId}
+                </span>
+              </p>
+              <p className="text-xs text-slate-600 mt-0.5">{n.message}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ReportsSection({
+  students,
+  attendance,
+  fees,
+  payments,
+  selectedMonth,
+  onChangeMonth,
+}: {
+  students: Student[];
+  attendance: AttendanceRecord[];
+  fees: FeeRecord[];
+  payments: Payment[];
+  selectedMonth: string;
+  onChangeMonth: (m: string) => void;
+}) {
+  const monthFees = fees.filter((f) => f.month === selectedMonth);
+  const monthAttendance = attendance.filter((a) => a.month === selectedMonth);
+
+  const reports = [
+    {
+      title: 'Student List Report',
+      desc: `${students.length} enrolled students with IDs, courses, batches, and fee plans.`,
+      action: () =>
+        downloadCSV(
+          `LEH_Students_${selectedMonth}.csv`,
+          ['Student ID', 'Full Name', 'Father Name', 'CNIC', 'Phone', 'Course', 'Batch', 'Timing', 'Admission Date', 'Monthly Fee', 'Discount', 'Net Fee', 'Status'],
+          students.map((s) => [s.studentId, s.fullName, s.fatherName, s.cnic, s.phone, s.courseName, s.batchName, s.classTiming, s.admissionDate, s.monthlyFee, s.discount, s.netMonthlyFee, s.status])
+        ),
+    },
+    {
+      title: 'Attendance Report',
+      desc: `${monthAttendance.length} attendance records logged for ${formatMonthLabel(selectedMonth)}.`,
+      action: () =>
+        downloadCSV(
+          `LEH_Attendance_${selectedMonth}.csv`,
+          ['Date', 'Student ID', 'Student Name', 'Status', 'Note'],
+          monthAttendance.map((a) => [a.date, a.studentId, a.studentName, a.status, a.note || ''])
+        ),
+    },
+    {
+      title: 'Fee Collection Report',
+      desc: `Full monthly fee ledger for ${formatMonthLabel(selectedMonth)} (${monthFees.length} records).`,
+      action: () =>
+        downloadCSV(
+          `LEH_Fee_Collection_${selectedMonth}.csv`,
+          ['Student ID', 'Student Name', 'Course', 'Month', 'Base Fee', 'Discount', 'Total Fee', 'Approved Paid', 'Remaining Fee', 'Due Date', 'Status'],
+          monthFees.map((f) => [f.studentId, f.studentName, f.courseName || '', f.monthLabel, f.baseFee, f.discount, f.totalFee, f.approvedPaid, f.remainingFee, f.dueDate, f.status])
+        ),
+    },
+    {
+      title: 'Unpaid Fees Report',
+      desc: `${monthFees.filter((f) => f.status === 'unpaid').length} unpaid vouchers in ${formatMonthLabel(selectedMonth)}.`,
+      action: () =>
+        downloadCSV(
+          `LEH_Unpaid_Fees_${selectedMonth}.csv`,
+          ['Student ID', 'Student Name', 'Course', 'Total Fee', 'Remaining Fee', 'Due Date'],
+          monthFees.filter((f) => f.status === 'unpaid').map((f) => [f.studentId, f.studentName, f.courseName || '', f.totalFee, f.remainingFee, f.dueDate])
+        ),
+    },
+    {
+      title: 'Partial Payment Report',
+      desc: `${monthFees.filter((f) => f.status === 'partially_paid').length} partially paid accounts in ${formatMonthLabel(selectedMonth)}.`,
+      action: () =>
+        downloadCSV(
+          `LEH_Partial_Payments_${selectedMonth}.csv`,
+          ['Student ID', 'Student Name', 'Course', 'Total Fee', 'Approved Paid', 'Remaining Fee', 'Due Date'],
+          monthFees.filter((f) => f.status === 'partially_paid').map((f) => [f.studentId, f.studentName, f.courseName || '', f.totalFee, f.approvedPaid, f.remainingFee, f.dueDate])
+        ),
+    },
+    {
+      title: 'Payment History Report',
+      desc: `${payments.length} total manual payment submissions across all months.`,
+      action: () =>
+        downloadCSV(
+          `LEH_Payment_History_All.csv`,
+          ['Payment ID', 'Student ID', 'Student Name', 'Month', 'Method', 'Transaction ID', 'Amount', 'Date', 'Status', 'Rejection Reason'],
+          payments.map((p) => [p.id, p.studentId, p.studentName, p.monthLabel, p.method, p.transactionId, p.amount, p.paymentDate, p.status, p.rejectionReason])
+        ),
+    },
+  ];
+
+  return (
+    <div className="space-y-5 animate-fade-up">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="font-display text-xl font-bold text-[#0B192C]">
+            Downloadable Monthly Reports
+          </h2>
+          <p className="text-sm text-slate-600">
+            Export CSV files compatible with Microsoft Excel and Google Sheets.
+          </p>
+        </div>
+        <input
+          type="month"
+          value={selectedMonth}
+          onChange={(e) => onChangeMonth(e.target.value)}
+          className="px-3.5 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {reports.map((r) => (
+          <div key={r.title} className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
+            <div>
+              <h3 className="font-display text-base font-bold text-[#0B192C]">{r.title}</h3>
+              <p className="mt-1.5 text-sm text-slate-600">{r.desc}</p>
+            </div>
+            <button
+              type="button"
+              onClick={r.action}
+              className="mt-5 inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              Download CSV / Excel
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function InstituteSettingsSection({
+  settings,
+  onSaved,
+  onToast,
+}: {
+  settings: InstituteSettings;
+  onSaved: (s: InstituteSettings) => void;
+  onToast: (msg: string) => void;
+}) {
+  const [form, setForm] = useState<InstituteSettings>(settings);
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await saveInstituteSettings(form);
+      onSaved(form);
+      onToast('Institute and payment account settings saved.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to save settings.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6 animate-fade-up max-w-4xl">
+      <div className="flex items-center gap-2.5 pb-4 border-b border-slate-200">
+        <Settings className="w-5 h-5 text-[#1D4ED8]" />
+        <div>
+          <h2 className="font-display text-lg font-bold text-[#0B192C]">
+            Institute &amp; Payment Account Settings
+          </h2>
+          <p className="text-xs text-slate-600">
+            Configure JazzCash and EasyPaisa numbers shown to students when paying monthly fees. Nothing is hardcoded.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">Institute Name</label>
+          <input
+            type="text"
+            required
+            value={form.instituteName}
+            onChange={(e) => setForm({ ...form, instituteName: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">Student ID Prefix</label>
+          <input
+            type="text"
+            required
+            maxLength={10}
+            value={form.studentIdPrefix || 'LEH'}
+            onChange={(e) => setForm({ ...form, studentIdPrefix: e.target.value.toUpperCase() })}
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">Institute Motto</label>
+          <input
+            type="text"
+            required
+            value={form.motto}
+            onChange={(e) => setForm({ ...form, motto: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">Default Monthly Fee (PKR)</label>
+          <input
+            type="number"
+            min={0}
+            required
+            value={form.defaultMonthlyFee}
+            onChange={(e) => setForm({ ...form, defaultMonthlyFee: Number(e.target.value) })}
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">Monthly Due Day (1–28)</label>
+          <input
+            type="number"
+            min={1}
+            max={28}
+            required
+            value={form.dueDayOfMonth}
+            onChange={(e) => setForm({ ...form, dueDayOfMonth: Number(e.target.value) })}
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+      </div>
+
+      <div className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <h3 className="sm:col-span-2 font-display text-sm font-bold text-[#0B192C]">
+          JazzCash Account Details
+        </h3>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">JazzCash Account Title</label>
+          <input
+            type="text"
+            required
+            value={form.jazzCashTitle}
+            onChange={(e) => setForm({ ...form, jazzCashTitle: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">JazzCash Account Number</label>
+          <input
+            type="text"
+            required
+            value={form.jazzCashNumber}
+            onChange={(e) => setForm({ ...form, jazzCashNumber: e.target.value })}
+            placeholder="0300-1234567"
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+      </div>
+
+      <div className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <h3 className="sm:col-span-2 font-display text-sm font-bold text-[#0B192C]">
+          EasyPaisa Account Details
+        </h3>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">EasyPaisa Account Title</label>
+          <input
+            type="text"
+            required
+            value={form.easyPaisaTitle}
+            onChange={(e) => setForm({ ...form, easyPaisaTitle: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">EasyPaisa Account Number</label>
+          <input
+            type="text"
+            required
+            value={form.easyPaisaNumber}
+            onChange={(e) => setForm({ ...form, easyPaisaNumber: e.target.value })}
+            placeholder="0345-1234567"
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <label className="block text-xs font-medium text-slate-600 mb-1">Payment Instructions</label>
+          <textarea
+            rows={2}
+            value={form.paymentInstructions || ''}
+            onChange={(e) => setForm({ ...form, paymentInstructions: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+      </div>
+
+      <div className="pt-4 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">Public Contact Phone</label>
+          <input
+            type="text"
+            required
+            value={form.contactPhone}
+            onChange={(e) => setForm({ ...form, contactPhone: e.target.value })}
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">Public Contact Email</label>
+          <input
+            type="email"
+            required
+            value={form.contactEmail}
+            onChange={(e) => setForm({ ...form, contactEmail: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <label className="block text-xs font-medium text-slate-600 mb-1">Campus Address</label>
+          <input
+            type="text"
+            value={form.address || ''}
+            onChange={(e) => setForm({ ...form, address: e.target.value })}
+            className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+      </div>
+
+      <div className="flex justify-end pt-2">
+        <button
+          type="submit"
+          disabled={saving}
+          className="px-6 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+        >
+          {saving ? 'Saving Settings...' : 'Save Institute Settings'}
+        </button>
+      </div>
+    </form>
+  );
+}
