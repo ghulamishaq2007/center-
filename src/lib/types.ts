@@ -204,6 +204,8 @@ export interface NotificationItem {
   message: string;
   type: 'payment' | 'assignment' | 'fee' | 'attendance' | 'general';
   read: boolean;
+  relatedId?: string;
+  relatedType?: 'assignment' | 'fee' | 'payment' | 'general';
   createdBy: string;
   createdAt?: unknown;
 }
@@ -224,6 +226,54 @@ export interface ContactMessage {
   email?: string;
   message: string;
   status: 'new' | 'replied';
+  createdAt?: unknown;
+}
+
+export type StaffRole = 'owner' | 'manager' | 'receptionist' | 'accountant';
+export type AssignableStaffRole = Exclude<StaffRole, 'owner'>;
+
+export interface StaffPermissions {
+  viewStudents: boolean;
+  addStudents: boolean;
+  editStudents: boolean;
+  manageBatches: boolean;
+  viewAttendance: boolean;
+  markAttendance: boolean;
+  manageAssignments: boolean;
+  viewFees: boolean;
+  manageFees: boolean;
+  approvePayments: boolean;
+  sendNotifications: boolean;
+  accessReports: boolean;
+  accessSettings: boolean;
+}
+
+export type StaffPermissionKey = keyof StaffPermissions;
+
+export interface StaffMember {
+  id: string;
+  email: string;
+  authUid: string;
+  fullName: string;
+  role: AssignableStaffRole;
+  status: 'active' | 'inactive';
+  permissions: StaffPermissions;
+  createdBy: string;
+  lastLoginAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StaffAuditLog {
+  id: string;
+  actorUid: string;
+  actorEmail: string;
+  actorName: string;
+  actorRole: StaffRole;
+  action: string;
+  targetType: string;
+  targetId?: string;
+  details: string;
   createdAt?: unknown;
 }
 

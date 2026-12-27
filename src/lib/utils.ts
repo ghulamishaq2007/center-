@@ -116,6 +116,37 @@ export function formatTimestamp(ts: unknown): string {
   return '—';
 }
 
+export function formatTimestampDateTime(ts: unknown): string {
+  if (!ts) return 'Just now';
+  let d: Date | null = null;
+  if (typeof ts === 'string') {
+    const parsed = new Date(ts);
+    d = Number.isNaN(parsed.getTime()) ? null : parsed;
+  } else if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'toDate' in ts &&
+    typeof (ts as { toDate: () => Date }).toDate === 'function'
+  ) {
+    d = (ts as { toDate: () => Date }).toDate();
+  } else if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'seconds' in ts &&
+    typeof (ts as { seconds: number }).seconds === 'number'
+  ) {
+    d = new Date((ts as { seconds: number }).seconds * 1000);
+  }
+  if (!d) return 'Just now';
+  return d.toLocaleString('en-PK', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
 export function getFeeStatusMeta(status: FeeStatus): { label: string; text: string; bg: string; border: string; hex: string } {
   switch (status) {
     case 'paid':

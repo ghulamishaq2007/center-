@@ -53,13 +53,53 @@ service cloud.firestore {
       );
     }
 
-    // Verified super-admin email from runtime + trusted admins collection
+    // Strictly bijective email-to-doc-ID encoding (must match staffEmailKey() in src/lib/staffConfig.ts)
+    function staffEmailKey(email) {
+      return email.lower()
+        .replace('_', '_u_')
+        .replace('-', '_d_')
+        .replace('\\.', '_p_')
+        .replace('\\+', '_k_')
+        .replace('@', '_a_');
+    }
+
+    function isValidStaffKey(id) {
+      return id is string && id.size() >= 5 && id.size() <= 240 && id.matches('^[a-z0-9_]+$');
+    }
+
+    // Verified sole Owner / Super Admin email
+    function isOwner() {
+      return isEmailVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'g.ishaq2007@gmail.com';
+    }
+
     function isSuperAdmin() {
-      return isEmailVerified() && request.auth.token.email == 'g.ishaq2007@gmail.com';
+      return isOwner();
+    }
+
+    function currentStaffPath() {
+      return /databases/$(database)/documents/staff/$(staffEmailKey(request.auth.token.email));
+    }
+
+    function hasActiveStaffDoc() {
+      return isEmailVerified()
+        && request.auth.token.email is string
+        && exists(currentStaffPath())
+        && get(currentStaffPath()).data.status == 'active'
+        && get(currentStaffPath()).data.email == request.auth.token.email.lower();
+    }
+
+    function hasPerm(perm) {
+      return isOwner() || (
+        hasActiveStaffDoc()
+        && (perm in get(currentStaffPath()).data.permissions)
+        && get(currentStaffPath()).data.permissions[perm] == true
+      );
     }
 
     function isAdmin() {
-      return isSuperAdmin() || (isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isOwner() || (isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     function isStudentDocOwner(data) {
@@ -322,15 +362,26 @@ service cloud.firestore {
 
     function isValidNotification(d) {
       return d.keys().hasAll(['studentId', 'authUid', 'title', 'message', 'type', 'read', 'createdBy', 'createdAt'])
-        && d.keys().hasOnly(['studentId', 'authUid', 'title', 'message', 'type', 'read', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['studentId', 'authUid', 'title', 'message', 'type', 'read', 'relatedId', 'relatedType', 'createdBy', 'createdAt'])
         && isStr(d.studentId, 1, 32)
         && isStr(d.authUid, 1, 128)
         && isStr(d.title, 2, 140)
         && isStr(d.message, 2, 600)
         && d.type in ['payment', 'assignment', 'fee', 'attendance', 'general']
         && d.read is bool
+        && isOptStr(d, 'relatedId', 128)
+        && (!('relatedType' in d) || d.relatedType in ['assignment', 'fee', 'payment', 'general'])
         && isStr(d.createdBy, 1, 128)
         && d.createdAt is timestamp;
+    }
+
+    function isValidNotificationRead(d) {
+      return d.keys().hasAll(['authUid', 'studentId', 'notificationId', 'readAt'])
+        && d.keys().hasOnly(['authUid', 'studentId', 'notificationId', 'readAt'])
+        && isStr(d.authUid, 1, 128)
+        && isValidId(d.studentId) && d.studentId.size() <= 32
+        && isValidId(d.notificationId)
+        && d.readAt is timestamp;
     }
 
     function isValidPasswordReset(d) {
@@ -354,23 +405,144 @@ service cloud.firestore {
         && d.createdAt is timestamp;
     }
 
-    // ---------- Collection Rules ----------
-
-    // 1. Admins registry
-    match /admins/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (uid == request.auth.uid || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(uid) && isSuperAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
-      allow update: if isValidId(uid) && isSuperAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == existing().createdAt;
-      allow delete: if isValidId(uid) && isSuperAdmin();
+    function isValidStaffPermissions(p) {
+      return p is map
+        && p.keys().hasAll([
+          'viewStudents', 'addStudents', 'editStudents', 'manageBatches',
+          'viewAttendance', 'markAttendance', 'manageAssignments',
+          'viewFees', 'manageFees', 'approvePayments',
+          'sendNotifications', 'accessReports', 'accessSettings'
+        ])
+        && p.keys().hasOnly([
+          'viewStudents', 'addStudents', 'editStudents', 'manageBatches',
+          'viewAttendance', 'markAttendance', 'manageAssignments',
+          'viewFees', 'manageFees', 'approvePayments',
+          'sendNotifications', 'accessReports', 'accessSettings'
+        ])
+        && p.viewStudents is bool
+        && p.addStudents is bool
+        && p.editStudents is bool
+        && p.manageBatches is bool
+        && p.viewAttendance is bool
+        && p.markAttendance is bool
+        && p.manageAssignments is bool
+        && p.viewFees is bool
+        && p.manageFees is bool
+        && p.approvePayments is bool
+        && p.sendNotifications is bool
+        && p.accessReports is bool
+        && p.accessSettings is bool;
     }
 
-    // 2. Institute & payment account settings (readable only by authenticated users)
+    function isValidStaffMember(d) {
+      return d.keys().hasAll(['email', 'authUid', 'fullName', 'role', 'status', 'permissions', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['email', 'authUid', 'fullName', 'role', 'status', 'permissions', 'createdBy', 'lastLoginAt', 'createdAt', 'updatedAt'])
+        && isStr(d.email, 5, 100)
+        && d.email == d.email.lower()
+        && d.email != 'g.ishaq2007@gmail.com'
+        && isStr(d.authUid, 0, 128)
+        && isStr(d.fullName, 2, 120)
+        && d.role in ['manager', 'receptionist', 'accountant']
+        && d.status in ['active', 'inactive']
+        && isValidStaffPermissions(d.permissions)
+        && isStr(d.createdBy, 1, 128)
+        && (!('lastLoginAt' in d) || d.lastLoginAt is timestamp)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStaffAuditLog(d) {
+      return d.keys().hasAll(['actorUid', 'actorEmail', 'actorName', 'actorRole', 'action', 'targetType', 'details', 'createdAt'])
+        && d.keys().hasOnly(['actorUid', 'actorEmail', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && isStr(d.actorUid, 1, 128)
+        && isStr(d.actorEmail, 5, 160)
+        && isStr(d.actorName, 1, 120)
+        && d.actorRole in ['owner', 'manager', 'receptionist', 'accountant']
+        && isStr(d.action, 2, 80)
+        && isStr(d.targetType, 2, 60)
+        && isOptStr(d, 'targetId', 128)
+        && isStr(d.details, 2, 500)
+        && d.createdAt is timestamp;
+    }
+
+    // ---------- Collection Rules ----------
+
+    // 1. Legacy Admins registry (Owner-only management)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (uid == request.auth.uid || isOwner());
+      allow list: if isOwner();
+      allow create: if isValidId(uid) && isOwner() && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
+      allow update: if isValidId(uid) && isOwner() && isValidAdminUser(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(uid) && isOwner();
+    }
+
+    // 1b. Staff authorization & custom permissions registry (strictly Owner-managed)
+    match /staff/{staffKey} {
+      allow get: if isValidStaffKey(staffKey) && (
+        isOwner() ||
+        (
+          isEmailVerified()
+          && request.auth.token.email is string
+          && staffKey == staffEmailKey(request.auth.token.email)
+          && existing().email == request.auth.token.email.lower()
+        )
+      );
+      allow list: if isOwner();
+      allow create: if isValidStaffKey(staffKey)
+        && isOwner()
+        && isValidStaffMember(incoming())
+        && staffKey == staffEmailKey(incoming().email)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidStaffKey(staffKey)
+        && isValidStaffMember(incoming())
+        && incoming().email == existing().email
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isOwner() ||
+          // Active staff may only bind authUid once or refresh lastLoginAt — never role/permissions/status
+          (
+            isEmailVerified()
+            && request.auth.token.email is string
+            && staffKey == staffEmailKey(request.auth.token.email)
+            && existing().email == request.auth.token.email.lower()
+            && existing().status == 'active'
+            && incoming().authUid == request.auth.uid
+            && incoming().lastLoginAt == request.time
+            && (
+              (existing().authUid == '' && incoming().diff(existing()).affectedKeys().hasOnly(['authUid', 'lastLoginAt', 'updatedAt'])) ||
+              (existing().authUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'updatedAt']))
+            )
+          )
+        );
+      allow delete: if isValidStaffKey(staffKey) && isOwner();
+    }
+
+    // 1c. Immutable append-only staff & owner activity audit log
+    match /staffAuditLogs/{logId} {
+      allow get, list: if isOwner();
+      allow create: if isValidId(logId)
+        && isValidStaffAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && request.auth.token.email is string
+        && incoming().actorEmail == request.auth.token.email.lower()
+        && incoming().createdAt == request.time
+        && (
+          (isOwner() && incoming().actorRole == 'owner') ||
+          (hasActiveStaffDoc() && incoming().actorRole == get(currentStaffPath()).data.role)
+        );
+      allow update, delete: if false;
+    }
+
+    // 2. Institute & payment account settings (readable by authenticated users; writable by Owner or accessSettings)
     match /settings/{settingId} {
       allow get: if isValidId(settingId) && isSignedIn();
-      allow list: if isAdmin();
-      allow create: if isValidId(settingId) && isAdmin() && isValidSettings(incoming()) && incoming().updatedAt == request.time;
-      allow update: if isValidId(settingId) && isAdmin() && isValidSettings(incoming()) && incoming().updatedAt == request.time;
+      allow list: if hasPerm('accessSettings');
+      allow create: if isValidId(settingId) && hasPerm('accessSettings') && isValidSettings(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && hasPerm('accessSettings') && isValidSettings(incoming()) && incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
@@ -378,7 +550,7 @@ service cloud.firestore {
     match /publicInfo/{docId} {
       allow get: if isValidId(docId);
       allow list: if false;
-      allow create, update: if isValidId(docId) && isAdmin() && isValidPublicInfo(incoming()) && incoming().updatedAt == request.time;
+      allow create, update: if isValidId(docId) && hasPerm('accessSettings') && isValidPublicInfo(incoming()) && incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
@@ -386,33 +558,33 @@ service cloud.firestore {
     match /courses/{courseId} {
       allow get: if isValidId(courseId);
       allow list: if true;
-      allow create: if isValidId(courseId) && isAdmin() && isValidCourse(incoming())
+      allow create: if isValidId(courseId) && hasPerm('manageBatches') && isValidCourse(incoming())
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(courseId) && isAdmin() && isValidCourse(incoming())
+      allow update: if isValidId(courseId) && hasPerm('manageBatches') && isValidCourse(incoming())
         && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
-      allow delete: if isValidId(courseId) && isAdmin();
+      allow delete: if isValidId(courseId) && hasPerm('manageBatches');
     }
 
     // 5. Batches
     match /batches/{batchId} {
       allow get: if isValidId(batchId) && isSignedIn();
       allow list: if isSignedIn();
-      allow create: if isValidId(batchId) && isAdmin() && isValidBatch(incoming())
+      allow create: if isValidId(batchId) && hasPerm('manageBatches') && isValidBatch(incoming())
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(batchId) && isAdmin() && isValidBatch(incoming())
+      allow update: if isValidId(batchId) && hasPerm('manageBatches') && isValidBatch(incoming())
         && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
-      allow delete: if isValidId(batchId) && isAdmin();
+      allow delete: if isValidId(batchId) && hasPerm('manageBatches');
     }
 
-    // 6. Students (PII isolated — strictly owner or admin)
+    // 6. Students (PII isolated — strictly owner, permitted staff, or owning student)
     match /students/{studentId} {
-      allow get: if isValidId(studentId) && (isAdmin() || isStudentDocOwner(existing()));
-      allow list: if isAdmin() || isStudentDocOwner(existing());
-      allow create: if isValidId(studentId) && isAdmin() && isValidStudent(incoming())
+      allow get: if isValidId(studentId) && (hasPerm('viewStudents') || isStudentDocOwner(existing()));
+      allow list: if hasPerm('viewStudents') || isStudentDocOwner(existing());
+      allow create: if isValidId(studentId) && hasPerm('addStudents') && isValidStudent(incoming())
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isValidId(studentId) && isValidStudent(incoming()) && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time && (
-          isAdmin() ||
+          hasPerm('editStudents') ||
           // One-time secure binding of Google Auth UID for pre-registered loginEmail
           (
             isEmailVerified()
@@ -424,39 +596,45 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['authUid', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(studentId) && isAdmin();
+      allow delete: if isValidId(studentId) && isOwner();
     }
 
     // 7. Attendance records
     match /attendance/{recordId} {
-      allow get: if isValidId(recordId) && (isAdmin() || (isSignedIn() && existing().authUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.authUid == request.auth.uid);
-      allow create: if isValidId(recordId) && isAdmin() && isValidAttendance(incoming())
+      allow get: if isValidId(recordId) && (
+        hasPerm('viewAttendance') ||
+        hasPerm('markAttendance') ||
+        (isSignedIn() && existing().authUid == request.auth.uid)
+      );
+      allow list: if hasPerm('viewAttendance') ||
+        hasPerm('markAttendance') ||
+        (isSignedIn() && resource.data.authUid == request.auth.uid);
+      allow create: if isValidId(recordId) && hasPerm('markAttendance') && isValidAttendance(incoming())
         && incoming().markedBy == request.auth.uid
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(recordId) && isAdmin() && isValidAttendance(incoming())
+      allow update: if isValidId(recordId) && hasPerm('markAttendance') && isValidAttendance(incoming())
         && incoming().studentId == existing().studentId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
-      allow delete: if isValidId(recordId) && isAdmin();
+      allow delete: if isValidId(recordId) && isOwner();
     }
 
     // 8. Assignments
     match /assignments/{assignmentId} {
       allow get: if isValidId(assignmentId) && isSignedIn();
       allow list: if isSignedIn();
-      allow create: if isValidId(assignmentId) && isAdmin() && isValidAssignment(incoming())
+      allow create: if isValidId(assignmentId) && hasPerm('manageAssignments') && isValidAssignment(incoming())
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(assignmentId) && isAdmin() && isValidAssignment(incoming())
+      allow update: if isValidId(assignmentId) && hasPerm('manageAssignments') && isValidAssignment(incoming())
         && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
-      allow delete: if isValidId(assignmentId) && isAdmin();
+      allow delete: if isValidId(assignmentId) && hasPerm('manageAssignments');
     }
 
     // 9. Assignment submissions
     match /submissions/{submissionId} {
-      allow get: if isValidId(submissionId) && (isAdmin() || (isSignedIn() && existing().authUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.authUid == request.auth.uid);
+      allow get: if isValidId(submissionId) && (hasPerm('manageAssignments') || (isSignedIn() && existing().authUid == request.auth.uid));
+      allow list: if hasPerm('manageAssignments') || (isSignedIn() && resource.data.authUid == request.auth.uid);
       allow create: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming())
         && incoming().authUid == request.auth.uid
         && incoming().status == 'submitted'
@@ -470,7 +648,7 @@ service cloud.firestore {
         && incoming().authUid == existing().authUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time && (
-          isAdmin() ||
+          hasPerm('manageAssignments') ||
           (
             isSignedIn()
             && existing().authUid == request.auth.uid
@@ -479,21 +657,39 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['fileUrl', 'fileName', 'notes', 'status', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(submissionId) && isAdmin();
+      allow delete: if isValidId(submissionId) && isOwner();
     }
 
     // 10. Monthly fee records
     match /feeRecords/{feeId} {
-      allow get: if isValidId(feeId) && (isAdmin() || (isSignedIn() && existing().authUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.authUid == request.auth.uid);
-      allow create: if isValidId(feeId) && isAdmin() && isValidFeeRecord(incoming())
-        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow get: if isValidId(feeId) && (
+        hasPerm('viewFees') ||
+        hasPerm('manageFees') ||
+        hasPerm('approvePayments') ||
+        hasPerm('accessReports') ||
+        (isSignedIn() && existing().authUid == request.auth.uid)
+      );
+      allow list: if hasPerm('viewFees') ||
+        hasPerm('manageFees') ||
+        hasPerm('approvePayments') ||
+        hasPerm('accessReports') ||
+        (isSignedIn() && resource.data.authUid == request.auth.uid);
+      allow create: if isValidId(feeId) && isValidFeeRecord(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time
+        && (
+          hasPerm('manageFees') ||
+          (hasPerm('addStudents') && incoming().approvedPaid == 0)
+        );
       allow update: if isValidId(feeId) && isValidFeeRecord(incoming())
         && incoming().studentId == existing().studentId
         && incoming().month == existing().month
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time && (
-          isAdmin() ||
+          hasPerm('manageFees') ||
+          (
+            hasPerm('approvePayments')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['approvedPaid', 'remainingFee', 'status', 'updatedAt'])
+          ) ||
           // Student can ONLY mark fee status as under_review when submitting a payment proof
           (
             isSignedIn()
@@ -503,13 +699,23 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(feeId) && isAdmin();
+      allow delete: if isValidId(feeId) && isOwner();
     }
 
     // 11. Manual payment proofs
     match /payments/{paymentId} {
-      allow get: if isValidId(paymentId) && (isAdmin() || (isSignedIn() && existing().authUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.authUid == request.auth.uid);
+      allow get: if isValidId(paymentId) && (
+        hasPerm('viewFees') ||
+        hasPerm('manageFees') ||
+        hasPerm('approvePayments') ||
+        hasPerm('accessReports') ||
+        (isSignedIn() && existing().authUid == request.auth.uid)
+      );
+      allow list: if hasPerm('viewFees') ||
+        hasPerm('manageFees') ||
+        hasPerm('approvePayments') ||
+        hasPerm('accessReports') ||
+        (isSignedIn() && resource.data.authUid == request.auth.uid);
       allow create: if isValidId(paymentId) && isSignedIn() && isValidPayment(incoming())
         && incoming().authUid == request.auth.uid
         && incoming().status == 'under_review'
@@ -520,8 +726,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && get(/databases/$(database)/documents/feeRecords/$(incoming().feeId)).data.authUid == request.auth.uid
         && existsAfter(/databases/$(database)/documents/transactionIds/$(incoming().transactionIdKey));
-      // Terminal state lock: only admin can approve or reject, and ONLY from under_review
-      allow update: if isValidId(paymentId) && isAdmin() && isValidPayment(incoming())
+      // Terminal state lock: only Owner or staff with approvePayments can approve or reject from under_review
+      allow update: if isValidId(paymentId) && hasPerm('approvePayments') && isValidPayment(incoming())
         && existing().status == 'under_review'
         && incoming().status in ['approved', 'rejected']
         && incoming().feeId == existing().feeId
@@ -540,30 +746,42 @@ service cloud.firestore {
     // 12. Transaction ID deduplication lock (prevents duplicate transaction IDs)
     match /transactionIds/{txKey} {
       allow get: if isValidId(txKey) && isSignedIn();
-      allow list: if isAdmin();
+      allow list: if hasPerm('viewFees') || hasPerm('approvePayments');
       allow create: if isValidId(txKey) && isSignedIn() && isValidTxIdLock(incoming())
         && !exists(/databases/$(database)/documents/transactionIds/$(txKey))
         && incoming().authUid == request.auth.uid
         && incoming().createdAt == request.time;
       allow update: if false;
-      allow delete: if isValidId(txKey) && isAdmin();
+      allow delete: if isValidId(txKey) && isOwner();
     }
 
     // 13. Notifications
     match /notifications/{notificationId} {
       allow get: if isValidId(notificationId) && (
-        isAdmin() ||
+        hasPerm('sendNotifications') ||
+        hasPerm('manageAssignments') ||
+        hasPerm('approvePayments') ||
+        hasPerm('manageFees') ||
         (isSignedIn() && (existing().authUid == request.auth.uid || existing().authUid == 'ALL'))
       );
-      allow list: if isAdmin() || (
+      allow list: if hasPerm('sendNotifications') ||
+        hasPerm('manageAssignments') ||
+        hasPerm('approvePayments') ||
+        hasPerm('manageFees') || (
         isSignedIn() && (resource.data.authUid == request.auth.uid || resource.data.authUid == 'ALL')
       );
-      allow create: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming())
+      allow create: if isValidId(notificationId) && isValidNotification(incoming())
         && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (
+          hasPerm('sendNotifications') ||
+          (hasPerm('manageAssignments') && incoming().type == 'assignment') ||
+          (hasPerm('approvePayments') && incoming().type == 'payment') ||
+          (hasPerm('manageFees') && incoming().type == 'fee')
+        );
       allow update: if isValidId(notificationId) && isValidNotification(incoming())
         && incoming().createdAt == existing().createdAt && (
-          isAdmin() ||
+          hasPerm('sendNotifications') ||
           (
             isSignedIn()
             && existing().authUid == request.auth.uid
@@ -571,31 +789,43 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
           )
         );
-      allow delete: if isValidId(notificationId) && isAdmin();
+      allow delete: if isValidId(notificationId) && isOwner();
     }
 
-    // 14. Password reset requests (admin-reviewed)
+    // 13b. Per-student read receipts for broadcast notifications
+    match /notificationReads/{readId} {
+      allow get: if isValidId(readId) && (isOwner() || (isSignedIn() && existing().authUid == request.auth.uid));
+      allow list: if isOwner() || (isSignedIn() && resource.data.authUid == request.auth.uid);
+      allow create: if isValidId(readId) && isSignedIn() && isValidNotificationRead(incoming())
+        && incoming().authUid == request.auth.uid
+        && incoming().readAt == request.time
+        && exists(/databases/$(database)/documents/notifications/$(incoming().notificationId));
+      allow update: if false;
+      allow delete: if isValidId(readId) && isOwner();
+    }
+
+    // 14. Password reset requests (Owner or sendNotifications staff)
     match /passwordResetRequests/{requestId} {
-      allow get, list: if isAdmin();
+      allow get, list: if hasPerm('sendNotifications');
       allow create: if isValidId(requestId) && isValidPasswordReset(incoming())
         && incoming().status == 'pending'
         && incoming().createdAt == request.time;
-      allow update: if isValidId(requestId) && isAdmin() && isValidPasswordReset(incoming())
+      allow update: if isValidId(requestId) && hasPerm('sendNotifications') && isValidPasswordReset(incoming())
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
-      allow delete: if isValidId(requestId) && isAdmin();
+      allow delete: if isValidId(requestId) && isOwner();
     }
 
     // 15. Public contact messages
     match /contactMessages/{messageId} {
-      allow get, list: if isAdmin();
+      allow get, list: if hasPerm('sendNotifications');
       allow create: if isValidId(messageId) && isValidContactMessage(incoming())
         && incoming().status == 'new'
         && incoming().createdAt == request.time;
-      allow update: if isValidId(messageId) && isAdmin() && isValidContactMessage(incoming())
+      allow update: if isValidId(messageId) && hasPerm('sendNotifications') && isValidContactMessage(incoming())
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
-      allow delete: if isValidId(messageId) && isAdmin();
+      allow delete: if isValidId(messageId) && isOwner();
     }
   }
 }

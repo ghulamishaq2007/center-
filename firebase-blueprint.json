@@ -327,10 +327,24 @@
         "message": { "type": "string", "maxLength": 600 },
         "type": { "type": "string", "enum": ["payment", "assignment", "fee", "attendance", "general"] },
         "read": { "type": "boolean" },
+        "relatedId": { "type": "string", "maxLength": 128 },
+        "relatedType": { "type": "string", "enum": ["assignment", "fee", "payment", "general"] },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["studentId", "authUid", "title", "message", "type", "read", "createdBy", "createdAt"]
+    },
+    "NotificationRead": {
+      "title": "NotificationRead",
+      "description": "Per-student read receipt for broadcast notifications.",
+      "type": "object",
+      "properties": {
+        "authUid": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 32 },
+        "notificationId": { "type": "string", "maxLength": 128 },
+        "readAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authUid", "studentId", "notificationId", "readAt"]
     },
     "PasswordResetRequest": {
       "title": "PasswordResetRequest",
@@ -358,10 +372,64 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "phone", "message", "status", "createdAt"]
+    },
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Authorized staff account with role and fine-grained permissions. Managed exclusively by Owner.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 100 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["manager", "receptionist", "accountant"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "permissions": {
+          "type": "object",
+          "properties": {
+            "viewStudents": { "type": "boolean" },
+            "addStudents": { "type": "boolean" },
+            "editStudents": { "type": "boolean" },
+            "manageBatches": { "type": "boolean" },
+            "viewAttendance": { "type": "boolean" },
+            "markAttendance": { "type": "boolean" },
+            "manageAssignments": { "type": "boolean" },
+            "viewFees": { "type": "boolean" },
+            "manageFees": { "type": "boolean" },
+            "approvePayments": { "type": "boolean" },
+            "sendNotifications": { "type": "boolean" },
+            "accessReports": { "type": "boolean" },
+            "accessSettings": { "type": "boolean" }
+          }
+        },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "authUid", "fullName", "role", "status", "permissions", "createdBy", "createdAt", "updatedAt"]
+    },
+    "StaffAuditLog": {
+      "title": "StaffAuditLog",
+      "description": "Immutable append-only activity log for Owner and Staff actions.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["owner", "manager", "receptionist", "accountant"] },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "actorName", "actorRole", "action", "targetType", "details", "createdAt"]
     }
   },
   "firestore": {
-    "/admins/{uid}": { "schema": "AdminUser", "description": "Admin role records" },
+    "/admins/{uid}": { "schema": "AdminUser", "description": "Legacy admin role records" },
+    "/staff/{staffKey}": { "schema": "StaffMember", "description": "Authorized staff accounts and custom permissions keyed by encoded lowercase email" },
+    "/staffAuditLogs/{logId}": { "schema": "StaffAuditLog", "description": "Immutable staff and owner activity audit logs" },
     "/settings/{settingId}": { "schema": "InstituteSettings", "description": "Institute & payment account configuration" },
     "/publicInfo/{docId}": { "schema": "PublicInfo", "description": "Public institute metadata for homepage" },
     "/courses/{courseId}": { "schema": "Course", "description": "Institute courses catalog" },
@@ -374,6 +442,7 @@
     "/payments/{paymentId}": { "schema": "Payment", "description": "Manual payment proofs" },
     "/transactionIds/{txKey}": { "schema": "TransactionIdLock", "description": "Unique transaction ID locks" },
     "/notifications/{notificationId}": { "schema": "Notification", "description": "Student notifications" },
+    "/notificationReads/{readId}": { "schema": "NotificationRead", "description": "Per-student read receipts for broadcast notifications" },
     "/passwordResetRequests/{requestId}": { "schema": "PasswordResetRequest", "description": "Password reset requests" },
     "/contactMessages/{messageId}": { "schema": "ContactMessage", "description": "Homepage contact messages" }
   }

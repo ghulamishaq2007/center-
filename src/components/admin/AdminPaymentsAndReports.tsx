@@ -13,6 +13,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { useState, type FormEvent } from 'react';
 import { FeeReceiptModal } from '../FeeReceiptModal';
@@ -25,6 +26,7 @@ import {
   saveInstituteSettings,
   updateStudentFeeRecord,
 } from '../../lib/firestoreService';
+import { logStaffActivity, type AuditActor } from '../../lib/staffService';
 import type {
   AttendanceRecord,
   ContactMessage,
@@ -52,6 +54,8 @@ export function FeesManagementSection({
   payments,
   settings,
   selectedMonth,
+  canManageFees = true,
+  actor,
   onChangeMonth,
   onRefresh,
   onToast,
@@ -61,6 +65,8 @@ export function FeesManagementSection({
   payments: Payment[];
   settings: InstituteSettings;
   selectedMonth: string;
+  canManageFees?: boolean;
+  actor?: AuditActor | null;
   onChangeMonth: (m: string) => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
@@ -81,6 +87,7 @@ export function FeesManagementSection({
     .filter((f) => statusFilter === 'all' || f.status === statusFilter);
 
   const handleGenerate = async () => {
+    if (!canManageFees) return;
     setGenerating(true);
     try {
       const res = await generateMonthlyFeesForStudents(
@@ -88,6 +95,12 @@ export function FeesManagementSection({
         selectedMonth,
         settings.dueDayOfMonth || 10
       );
+      await logStaffActivity(actor, {
+        action: 'fees_generated',
+        targetType: 'feeRecords',
+        targetId: selectedMonth,
+        details: `Generated ${res.created} fee vouchers for ${formatMonthLabel(selectedMonth)} (${res.skipped} skipped).`,
+      });
       onToast(
         `Generated ${res.created} fee vouchers for ${formatMonthLabel(selectedMonth)} (${res.skipped} already existed).`
       );
@@ -110,7 +123,7 @@ export function FeesManagementSection({
 
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!editingFee) return;
+    if (!editingFee || !canManageFees) return;
     setSavingEdit(true);
     try {
       await updateStudentFeeRecord({
@@ -120,6 +133,12 @@ export function FeesManagementSection({
         scholarshipNote: editNote,
         approvedPaid: Number(editPaid) || 0,
         dueDate: editDueDate,
+      });
+      await logStaffActivity(actor, {
+        action: 'fee_updated',
+        targetType: 'feeRecords',
+        targetId: editingFee.id,
+        details: `Updated fee for ${editingFee.studentName} (${editingFee.monthLabel}): base Rs. ${editBaseFee}, discount Rs. ${editDiscount}, paid Rs. ${editPaid}.`,
       });
       setEditingFee(null);
       onToast('Student monthly fee record updated.');
@@ -149,14 +168,16 @@ export function FeesManagementSection({
             onChange={(e) => onChangeMonth(e.target.value)}
             className="px-3.5 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
           />
-          <button
-            type="button"
-            disabled={generating}
-            onClick={handleGenerate}
-            className="px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg whitespace-nowrap"
-          >
-            {generating ? 'Generating...' : 'Generate Monthly Fees'}
-          </button>
+          {canManageFees && (
+            <button
+              type="button"
+              disabled={generating}
+              onClick={handleGenerate}
+              className="px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg whitespace-nowrap"
+            >
+              {generating ? 'Generating...' : 'Generate Monthly Fees'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -228,13 +249,15 @@ export function FeesManagementSection({
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
-                        <button
-                          type="button"
-                          onClick={() => openEdit(f)}
-                          className="text-xs font-medium text-[#1D4ED8] hover:underline"
-                        >
-                          Edit
-                        </button>
+                        {canManageFees && (
+                          <button
+                            type="button"
+                            onClick={() => openEdit(f)}
+                            className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                          >
+                            Edit
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setReceiptFee(f)}
@@ -358,11 +381,15 @@ export function FeesManagementSection({
 export function PaymentVerificationSection({
   payments,
   adminUid,
+  canApprovePayments = true,
+  actor,
   onRefresh,
   onToast,
 }: {
   payments: Payment[];
   adminUid: string;
+  canApprovePayments?: boolean;
+  actor?: AuditActor | null;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
 }) {
@@ -375,9 +402,16 @@ export function PaymentVerificationSection({
   const filtered = payments.filter((p) => filter === 'all' || p.status === filter);
 
   const handleApprove = async (p: Payment) => {
+    if (!canApprovePayments) return;
     setBusyId(p.id);
     try {
       await adminApprovePayment({ payment: p, adminUid });
+      await logStaffActivity(actor, {
+        action: 'payment_approved',
+        targetType: 'payments',
+        targetId: p.id,
+        details: `Approved ${formatPKR(p.amount)} payment (${p.transactionId}) from ${p.studentName} for ${p.monthLabel}.`,
+      });
       onToast(`Payment of ${formatPKR(p.amount)} from ${p.studentName} approved and fee balance updated.`);
       await onRefresh();
     } catch (err) {
@@ -389,10 +423,16 @@ export function PaymentVerificationSection({
 
   const handleReject = async (e: FormEvent) => {
     e.preventDefault();
-    if (!rejectTarget) return;
+    if (!rejectTarget || !canApprovePayments) return;
     setBusyId(rejectTarget.id);
     try {
       await adminRejectPayment({ payment: rejectTarget, adminUid, reason: rejectReason });
+      await logStaffActivity(actor, {
+        action: 'payment_rejected',
+        targetType: 'payments',
+        targetId: rejectTarget.id,
+        details: `Rejected ${formatPKR(rejectTarget.amount)} payment (${rejectTarget.transactionId}) from ${rejectTarget.studentName}. Reason: ${rejectReason.trim()}.`,
+      });
       setRejectTarget(null);
       setRejectReason('');
       onToast('Payment rejected and student notified.');
@@ -493,7 +533,7 @@ export function PaymentVerificationSection({
                             <Eye className="w-3.5 h-3.5" />
                             View
                           </button>
-                          {p.status === 'under_review' && (
+                          {canApprovePayments && p.status === 'under_review' && (
                             <>
                               <button
                                 type="button"
@@ -644,18 +684,22 @@ export function PaymentVerificationSection({
 
 export function AdminNotificationsSection({
   students,
+  fees,
   notifications,
   resetRequests,
   contactMessages,
   adminUid,
+  actor,
   onRefresh,
   onToast,
 }: {
   students: Student[];
+  fees: FeeRecord[];
   notifications: NotificationItem[];
   resetRequests: PasswordResetRequest[];
   contactMessages: ContactMessage[];
   adminUid: string;
+  actor?: AuditActor | null;
   onRefresh: () => Promise<void>;
   onToast: (msg: string) => void;
 }) {
@@ -665,21 +709,108 @@ export function AdminNotificationsSection({
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
 
+  const selectedStudentOutstanding = (() => {
+    if (target === 'ALL') return null;
+    const unpaid = fees
+      .filter((f) => f.studentId === target && f.remainingFee > 0 && f.status !== 'paid')
+      .sort((a, b) => b.month.localeCompare(a.month));
+    if (unpaid.length === 0) return null;
+    const totalRemaining = unpaid.reduce((sum, f) => sum + f.remainingFee, 0);
+    return { latestFee: unpaid[0], totalRemaining };
+  })();
+
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
     setSending(true);
     try {
+      const cleanTitle = title.trim().slice(0, 140);
+      const cleanMsg = message.trim().slice(0, 500);
+
+      // For fee reminders targeting ALL, notify only active students with an outstanding balance with their exact amount
+      if (type === 'fee' && target === 'ALL') {
+        const activeWithDue = students
+          .filter((s) => s.status === 'active' && s.authUid)
+          .map((s) => {
+            const unpaid = fees
+              .filter((f) => f.studentId === s.studentId && f.remainingFee > 0 && f.status !== 'paid')
+              .sort((a, b) => b.month.localeCompare(a.month));
+            if (unpaid.length === 0) return null;
+            return {
+              student: s,
+              latestFee: unpaid[0],
+              totalRemaining: unpaid.reduce((sum, f) => sum + f.remainingFee, 0),
+            };
+          })
+          .filter((x): x is { student: Student; latestFee: FeeRecord; totalRemaining: number } => Boolean(x));
+
+        if (activeWithDue.length === 0) {
+          onToast('No active students currently have an outstanding fee balance.');
+          setSending(false);
+          return;
+        }
+
+        const chunkSize = 400;
+        for (let i = 0; i < activeWithDue.length; i += chunkSize) {
+          const batch = writeBatch(db);
+          activeWithDue.slice(i, i + chunkSize).forEach(({ student: s, latestFee, totalRemaining }) => {
+            const id = generateDocId('ntf');
+            const finalMessage = `${cleanMsg} Outstanding balance: ${formatPKR(totalRemaining)} (${latestFee.monthLabel}).`.slice(0, 600);
+            batch.set(doc(db, 'notifications', id), {
+              studentId: s.studentId,
+              authUid: s.authUid,
+              title: cleanTitle,
+              message: finalMessage,
+              type: 'fee',
+              read: false,
+              relatedId: latestFee.id,
+              relatedType: 'fee',
+              createdBy: adminUid,
+              createdAt: serverTimestamp(),
+            });
+          });
+          await batch.commit();
+        }
+        await logStaffActivity(actor, {
+          action: 'fee_reminder_broadcast',
+          targetType: 'notifications',
+          details: `Sent fee reminder "${cleanTitle}" to ${activeWithDue.length} student(s) with outstanding balances.`,
+        });
+        setTitle('');
+        setMessage('');
+        onToast(`Fee reminder sent to ${activeWithDue.length} student(s) with outstanding balances.`);
+        await onRefresh();
+        return;
+      }
+
       const selectedStudent = students.find((s) => s.studentId === target);
       const id = generateDocId('ntf');
+      let finalMessage = cleanMsg;
+      const relatedFields: { relatedId?: string; relatedType?: 'fee' | 'payment' | 'assignment' | 'general' } = {};
+
+      if (type === 'fee' && target !== 'ALL' && selectedStudentOutstanding) {
+        if (!finalMessage.toLowerCase().includes('rs.')) {
+          finalMessage = `${cleanMsg} Outstanding amount: ${formatPKR(selectedStudentOutstanding.totalRemaining)}.`.slice(0, 600);
+        }
+        relatedFields.relatedId = selectedStudentOutstanding.latestFee.id;
+        relatedFields.relatedType = 'fee';
+      }
+
       await setDoc(doc(db, 'notifications', id), {
         studentId: target === 'ALL' ? 'ALL' : target,
         authUid: target === 'ALL' ? 'ALL' : selectedStudent?.authUid || 'UNLINKED',
-        title: title.trim().slice(0, 140),
-        message: message.trim().slice(0, 600),
+        title: cleanTitle,
+        message: finalMessage,
         type,
         read: false,
+        ...relatedFields,
         createdBy: adminUid,
         createdAt: serverTimestamp(),
+      });
+      await logStaffActivity(actor, {
+        action: 'notification_sent',
+        targetType: 'notifications',
+        targetId: id,
+        details: `Sent ${type} notification "${cleanTitle}" to ${target}.`,
       });
       setTitle('');
       setMessage('');
@@ -694,12 +825,24 @@ export function AdminNotificationsSection({
 
   const resolveReset = async (r: PasswordResetRequest) => {
     await updateDoc(doc(db, 'passwordResetRequests', r.id), { status: 'resolved' });
+    await logStaffActivity(actor, {
+      action: 'password_reset_resolved',
+      targetType: 'passwordResetRequests',
+      targetId: r.id,
+      details: `Resolved password reset request for CNIC ${r.cnic}.`,
+    });
     onToast('Password reset request marked resolved.');
     await onRefresh();
   };
 
   const markMessageReplied = async (m: ContactMessage) => {
     await updateDoc(doc(db, 'contactMessages', m.id), { status: 'replied' });
+    await logStaffActivity(actor, {
+      action: 'inquiry_replied',
+      targetType: 'contactMessages',
+      targetId: m.id,
+      details: `Marked inquiry from ${m.name} as replied.`,
+    });
     onToast('Inquiry marked as replied.');
     await onRefresh();
   };
@@ -973,10 +1116,12 @@ export function ReportsSection({
 
 export function InstituteSettingsSection({
   settings,
+  actor,
   onSaved,
   onToast,
 }: {
   settings: InstituteSettings;
+  actor?: AuditActor | null;
   onSaved: (s: InstituteSettings) => void;
   onToast: (msg: string) => void;
 }) {
@@ -988,6 +1133,12 @@ export function InstituteSettingsSection({
     setSaving(true);
     try {
       await saveInstituteSettings(form);
+      await logStaffActivity(actor, {
+        action: 'settings_updated',
+        targetType: 'settings',
+        targetId: 'institute',
+        details: `Updated institute and payment account settings (${form.instituteName}).`,
+      });
       onSaved(form);
       onToast('Institute and payment account settings saved.');
     } catch (err) {

@@ -25,13 +25,15 @@ import {
   doc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { BrandMark } from '../components/BrandMark';
 import { FeeReceiptModal } from '../components/FeeReceiptModal';
 import { Modal } from '../components/Modal';
@@ -55,13 +57,28 @@ import {
   currentMonthKey,
   formatMonthLabel,
   formatPKR,
-  formatTimestamp,
+  formatTimestampDateTime,
   getAttendanceStatusMeta,
   getFeeStatusMeta,
   getPaymentStatusMeta,
   isValidHttpOrUploadUrl,
   maskCnic,
 } from '../lib/utils';
+
+function getNotificationTypeLabel(type: NotificationItem['type']): string {
+  switch (type) {
+    case 'assignment':
+      return 'Assignment';
+    case 'fee':
+      return 'Fee Reminder';
+    case 'payment':
+      return 'Payment Update';
+    case 'attendance':
+      return 'Attendance Alert';
+    default:
+      return 'Announcement';
+  }
+}
 
 type StudentSection =
   | 'dashboard'
@@ -98,6 +115,14 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
   const [fees, setFees] = useState<FeeRecord[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [personalNotifs, setPersonalNotifs] = useState<NotificationItem[]>([]);
+  const [broadcastNotifs, setBroadcastNotifs] = useState<NotificationItem[]>([]);
+  const [readBroadcastIds, setReadBroadcastIds] = useState<Set<string>>(() => new Set());
+  const [bellOpen, setBellOpen] = useState(false);
+  const [markingAll, setMarkingAll] = useState(false);
+  const [highlightedAssignmentId, setHighlightedAssignmentId] = useState<string | null>(null);
+  const [highlightedFeeId, setHighlightedFeeId] = useState<string | null>(null);
+  const bellRef = useRef<HTMLDivElement | null>(null);
 
   // UI state
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey());
@@ -142,8 +167,6 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         subSnap,
         feeSnap,
         paySnap,
-        personalNotifSnap,
-        allNotifSnap,
       ] = await Promise.all([
         loadInstituteSettings(),
         getDocs(query(collection(db, 'attendance'), where('authUid', '==', uid), limit(200))),
@@ -151,8 +174,6 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         getDocs(query(collection(db, 'submissions'), where('authUid', '==', uid), limit(100))),
         getDocs(query(collection(db, 'feeRecords'), where('authUid', '==', uid), limit(60))),
         getDocs(query(collection(db, 'payments'), where('authUid', '==', uid), limit(100))),
-        getDocs(query(collection(db, 'notifications'), where('authUid', '==', uid), limit(60))),
-        getDocs(query(collection(db, 'notifications'), where('authUid', '==', 'ALL'), limit(30))),
       ]);
 
       setSettings(cfg);
@@ -186,17 +207,6 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
           .map((d) => ({ id: d.id, ...(d.data() as Omit<Payment, 'id'>) }))
           .sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''))
       );
-
-      const notifMap = new Map<string, NotificationItem>();
-      [...personalNotifSnap.docs, ...allNotifSnap.docs].forEach((d) => {
-        notifMap.set(d.id, { id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) });
-      });
-      const notifList = Array.from(notifMap.values()).sort((a, b) => {
-        const at = (a.createdAt as { seconds?: number })?.seconds || 0;
-        const bt = (b.createdAt as { seconds?: number })?.seconds || 0;
-        return bt - at;
-      });
-      setNotifications(notifList);
     } catch (err) {
       setErrorMsg('Unable to load your student records right now. Please refresh.');
       console.error(err);
@@ -208,6 +218,111 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // Real-time Firestore listeners for personal notifications, broadcasts, and read receipts
+  const uid = user?.uid;
+  const studentCode = student?.studentId;
+  useEffect(() => {
+    if (!uid || !studentCode) return;
+
+    const personalQ = query(
+      collection(db, 'notifications'),
+      where('authUid', '==', uid),
+      limit(80)
+    );
+    const broadcastQ = query(
+      collection(db, 'notifications'),
+      where('authUid', '==', 'ALL'),
+      limit(40)
+    );
+    const readsQ = query(
+      collection(db, 'notificationReads'),
+      where('authUid', '==', uid),
+      limit(120)
+    );
+
+    const unsubPersonal = onSnapshot(
+      personalQ,
+      (snapshot) => {
+        setPersonalNotifs(
+          snapshot.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<NotificationItem, 'id'>),
+          }))
+        );
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'notifications');
+      }
+    );
+
+    const unsubBroadcast = onSnapshot(
+      broadcastQ,
+      (snapshot) => {
+        setBroadcastNotifs(
+          snapshot.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<NotificationItem, 'id'>),
+          }))
+        );
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'notifications');
+      }
+    );
+
+    const unsubReads = onSnapshot(
+      readsQ,
+      (snapshot) => {
+        const nextSet = new Set<string>();
+        snapshot.docs.forEach((d) => {
+          const data = d.data() as { notificationId?: string };
+          if (data.notificationId) nextSet.add(data.notificationId);
+        });
+        setReadBroadcastIds(nextSet);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'notificationReads');
+      }
+    );
+
+    return () => {
+      unsubPersonal();
+      unsubBroadcast();
+      unsubReads();
+    };
+  }, [uid, studentCode]);
+
+  // Merge and sort notifications whenever personal or broadcast streams update
+  useEffect(() => {
+    const map = new Map<string, NotificationItem>();
+    [...personalNotifs, ...broadcastNotifs].forEach((n) => map.set(n.id, n));
+    const merged = Array.from(map.values()).sort((a, b) => {
+      const at = (a.createdAt as { seconds?: number })?.seconds || Date.now() / 1000;
+      const bt = (b.createdAt as { seconds?: number })?.seconds || Date.now() / 1000;
+      return bt - at;
+    });
+    setNotifications(merged);
+  }, [personalNotifs, broadcastNotifs]);
+
+  // Close header notification dropdown on outside click or Escape key
+  useEffect(() => {
+    if (!bellOpen) return;
+    const onPointer = (e: MouseEvent) => {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBellOpen(false);
+    };
+    window.addEventListener('mousedown', onPointer);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [bellOpen]);
 
   // Derived KPI metrics
   const attendanceStats = useMemo(() => {
@@ -242,9 +357,28 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
     return thisMonth || fees[0] || null;
   }, [fees]);
 
+  const isNotificationRead = useCallback(
+    (item: NotificationItem) =>
+      item.authUid === 'ALL' ? readBroadcastIds.has(item.id) : Boolean(item.read),
+    [readBroadcastIds]
+  );
+
   const unreadCount = useMemo(
-    () => notifications.filter((n) => !n.read && n.authUid !== 'ALL').length,
-    [notifications]
+    () => notifications.filter((n) => !isNotificationRead(n)).length,
+    [notifications, isNotificationRead]
+  );
+
+  const unreadAssignmentCount = useMemo(
+    () => notifications.filter((n) => !isNotificationRead(n) && n.type === 'assignment').length,
+    [notifications, isNotificationRead]
+  );
+
+  const unreadFeeCount = useMemo(
+    () =>
+      notifications.filter(
+        (n) => !isNotificationRead(n) && (n.type === 'fee' || n.type === 'payment')
+      ).length,
+    [notifications, isNotificationRead]
   );
 
   // Calendar builder for selectedMonth
@@ -407,17 +541,109 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
     }
   };
 
-  const markNotificationRead = async (item: NotificationItem) => {
-    if (item.read || item.authUid === 'ALL') return;
-    try {
-      await updateDoc(doc(db, 'notifications', item.id), { read: true });
-      setNotifications((prev) =>
+  const markNotificationRead = useCallback(
+    async (item: NotificationItem) => {
+      if (!user || !student || isNotificationRead(item)) return;
+      if (item.authUid === 'ALL') {
+        const readId = `${user.uid}_${item.id}`.slice(0, 128);
+        setReadBroadcastIds((prev) => {
+          const next = new Set(prev);
+          next.add(item.id);
+          return next;
+        });
+        try {
+          await setDoc(doc(db, 'notificationReads', readId), {
+            authUid: user.uid,
+            studentId: student.studentId,
+            notificationId: item.id,
+            readAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `notificationReads/${readId}`);
+        }
+        return;
+      }
+
+      setPersonalNotifs((prev) =>
         prev.map((n) => (n.id === item.id ? { ...n, read: true } : n))
       );
+      try {
+        await updateDoc(doc(db, 'notifications', item.id), { read: true });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `notifications/${item.id}`);
+      }
+    },
+    [user, student, isNotificationRead]
+  );
+
+  const markAllNotificationsRead = useCallback(async () => {
+    if (!user || !student || unreadCount === 0) return;
+    setMarkingAll(true);
+    const unreadItems = notifications.filter((n) => !isNotificationRead(n));
+    try {
+      const chunkSize = 400;
+      for (let i = 0; i < unreadItems.length; i += chunkSize) {
+        const batch = writeBatch(db);
+        unreadItems.slice(i, i + chunkSize).forEach((item) => {
+          if (item.authUid === 'ALL') {
+            const readId = `${user.uid}_${item.id}`.slice(0, 128);
+            batch.set(doc(db, 'notificationReads', readId), {
+              authUid: user.uid,
+              studentId: student.studentId,
+              notificationId: item.id,
+              readAt: serverTimestamp(),
+            });
+          } else {
+            batch.update(doc(db, 'notifications', item.id), { read: true });
+          }
+        });
+        await batch.commit();
+      }
+      setPersonalNotifs((prev) => prev.map((n) => ({ ...n, read: true })));
+      setReadBroadcastIds((prev) => {
+        const next = new Set(prev);
+        unreadItems
+          .filter((n) => n.authUid === 'ALL')
+          .forEach((n) => next.add(n.id));
+        return next;
+      });
+      showToast('All notifications marked as read.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${item.id}`);
+      handleFirestoreError(err, OperationType.WRITE, 'notifications');
+    } finally {
+      setMarkingAll(false);
     }
-  };
+  }, [user, student, notifications, unreadCount, isNotificationRead]);
+
+  const openNotificationItem = useCallback(
+    async (item: NotificationItem) => {
+      setBellOpen(false);
+      await markNotificationRead(item);
+      if (item.type === 'assignment' || item.relatedType === 'assignment') {
+        setSection('assignments');
+        if (item.relatedId) {
+          setHighlightedAssignmentId(item.relatedId);
+          window.setTimeout(() => setHighlightedAssignmentId(null), 5000);
+        }
+      } else if (
+        item.type === 'fee' ||
+        item.type === 'payment' ||
+        item.relatedType === 'fee' ||
+        item.relatedType === 'payment'
+      ) {
+        setSection('fees');
+        if (item.relatedId) {
+          setHighlightedFeeId(item.relatedId);
+          window.setTimeout(() => setHighlightedFeeId(null), 5000);
+        }
+      } else if (item.type === 'attendance') {
+        setSection('attendance');
+      } else {
+        setSection('notifications');
+      }
+    },
+    [markNotificationRead]
+  );
 
   const handleLogout = async () => {
     await signOutUser();
@@ -507,11 +733,33 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
               >
                 <span className="flex items-center gap-3">
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <span>
+                    {item.label}
+                    {item.id === 'notifications' && unreadCount > 0 ? ` (${unreadCount})` : ''}
+                  </span>
                 </span>
                 {item.id === 'notifications' && unreadCount > 0 && (
-                  <span className="text-xs font-mono bg-blue-500 text-white px-1.5 py-0.5 rounded">
-                    {unreadCount}
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span className="w-2 h-2 rounded-full bg-[#DC2626]" aria-hidden="true" />
+                    <span className="text-[11px] font-mono font-semibold bg-[#DC2626] text-white px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                      {unreadCount}
+                    </span>
+                  </span>
+                )}
+                {item.id === 'assignments' && unreadAssignmentCount > 0 && (
+                  <span className="flex items-center gap-1 shrink-0">
+                    <span className="w-2 h-2 rounded-full bg-[#DC2626]" aria-hidden="true" />
+                    <span className="text-[11px] font-mono font-semibold bg-[#DC2626] text-white px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                      {unreadAssignmentCount}
+                    </span>
+                  </span>
+                )}
+                {item.id === 'fees' && unreadFeeCount > 0 && (
+                  <span className="flex items-center gap-1 shrink-0">
+                    <span className="w-2 h-2 rounded-full bg-[#DC2626]" aria-hidden="true" />
+                    <span className="text-[11px] font-mono font-semibold bg-[#DC2626] text-white px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                      {unreadFeeCount}
+                    </span>
                   </span>
                 )}
               </button>
@@ -555,19 +803,100 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => setSection('notifications')}
-              className="relative p-2 text-slate-600 hover:bg-slate-100 rounded-lg"
-              aria-label="Notifications"
-            >
-              <Bell className="w-5 h-5" />
-              {unreadCount > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 text-[10px] font-mono font-semibold text-white bg-[#DC2626] rounded-full flex items-center justify-center">
-                  {unreadCount}
-                </span>
+            <div className="relative" ref={bellRef}>
+              <button
+                type="button"
+                onClick={() => setBellOpen((v) => !v)}
+                className="relative p-2 text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+                aria-label="Open notifications dropdown"
+                aria-expanded={bellOpen}
+              >
+                <Bell className="w-5 h-5" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 text-[10px] font-mono font-semibold text-white bg-[#DC2626] rounded-full flex items-center justify-center">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {bellOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden z-50 animate-fade-up">
+                  <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-bold text-[#0B192C]">
+                      Notifications{unreadCount > 0 ? ` (${unreadCount})` : ''}
+                    </h3>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={markingAll}
+                        onClick={() => void markAllNotificationsRead()}
+                        className="text-xs font-medium text-[#1D4ED8] hover:underline disabled:opacity-50"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                    {notifications.length === 0 ? (
+                      <p className="px-4 py-6 text-sm text-slate-500 text-center">
+                        No notifications yet.
+                      </p>
+                    ) : (
+                      notifications.slice(0, 6).map((n) => {
+                        const isUnread = !isNotificationRead(n);
+                        return (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() => void openNotificationItem(n)}
+                            className={`w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors ${
+                              isUnread ? 'bg-blue-50/70' : 'bg-white'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#1D4ED8]">
+                                  {getNotificationTypeLabel(n.type)}
+                                </p>
+                                <p className={`text-sm mt-0.5 truncate ${isUnread ? 'font-bold text-[#0B192C]' : 'font-medium text-slate-800'}`}>
+                                  {n.title}
+                                </p>
+                              </div>
+                              {isUnread && (
+                                <span className="w-2 h-2 rounded-full bg-[#DC2626] mt-1.5 shrink-0" aria-label="Unread" />
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-600 mt-1 line-clamp-2">{n.message}</p>
+                            <p className="text-[11px] text-slate-400 mt-1 font-mono">
+                              {formatTimestampDateTime(n.createdAt)}
+                            </p>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                  <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBellOpen(false);
+                        setSection('notifications');
+                      }}
+                      className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+                    >
+                      View all notifications
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBellOpen(false)}
+                      className="text-xs text-slate-500 hover:text-slate-800"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
               )}
-            </button>
+            </div>
             <button
               type="button"
               onClick={() => setSection('profile')}
@@ -729,29 +1058,68 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     {/* Recent Notifications */}
                     <section className="bg-white border border-slate-200 rounded-xl p-5">
-                      <div className="flex items-center justify-between mb-4">
+                      <div className="flex items-center justify-between gap-2 mb-4">
                         <h3 className="font-display text-base font-bold text-[#0B192C]">
                           Recent Notifications
+                          {unreadCount > 0 ? ` (${unreadCount} unread)` : ''}
                         </h3>
-                        <button
-                          type="button"
-                          onClick={() => setSection('notifications')}
-                          className="text-xs font-medium text-[#1D4ED8] hover:underline"
-                        >
-                          See all
-                        </button>
+                        <div className="flex items-center gap-3 shrink-0">
+                          {unreadCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={markingAll}
+                              onClick={() => void markAllNotificationsRead()}
+                              className="text-xs font-medium text-slate-600 hover:text-[#1D4ED8] disabled:opacity-50"
+                            >
+                              Mark all read
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSection('notifications')}
+                            className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                          >
+                            See all
+                          </button>
+                        </div>
                       </div>
                       {notifications.length === 0 ? (
                         <p className="text-sm text-slate-500 py-4">No notifications yet.</p>
                       ) : (
-                        <div className="divide-y divide-slate-100">
-                          {notifications.slice(0, 4).map((n) => (
-                            <div key={n.id} className="py-3">
-                              <p className="text-sm font-semibold text-[#0B192C]">{n.title}</p>
-                              <p className="text-xs text-slate-600 mt-0.5 line-clamp-2">{n.message}</p>
-                              <p className="text-[11px] text-slate-400 mt-1">{formatTimestamp(n.createdAt)}</p>
-                            </div>
-                          ))}
+                        <div className="space-y-2">
+                          {notifications.slice(0, 5).map((n) => {
+                            const isUnread = !isNotificationRead(n);
+                            return (
+                              <button
+                                key={n.id}
+                                type="button"
+                                onClick={() => void openNotificationItem(n)}
+                                className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                                  isUnread
+                                    ? 'bg-blue-50/80 border-blue-200 hover:bg-blue-50'
+                                    : 'bg-white border-slate-100 hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="text-[11px] font-semibold text-[#1D4ED8]">
+                                      {getNotificationTypeLabel(n.type)}
+                                    </p>
+                                    <p className={`text-sm mt-0.5 ${isUnread ? 'font-bold text-[#0B192C]' : 'font-semibold text-slate-800'}`}>
+                                      {n.title}
+                                    </p>
+                                  </div>
+                                  {isUnread && (
+                                    <span className="w-2 h-2 rounded-full bg-[#DC2626] mt-1.5 shrink-0" aria-label="Unread" />
+                                  )}
+                                </div>
+                                <p className="text-xs text-slate-600 mt-1 line-clamp-2">{n.message}</p>
+                                <p className="text-[11px] text-slate-400 mt-1 font-mono">
+                                  {formatTimestampDateTime(n.createdAt)}
+                                </p>
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
                     </section>
@@ -1005,7 +1373,14 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                     assignments.map((a) => {
                       const sub = submissionByAsg.get(a.id);
                       return (
-                        <article key={a.id} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6">
+                        <article
+                          key={a.id}
+                          className={`bg-white border rounded-xl p-5 sm:p-6 transition-colors ${
+                            highlightedAssignmentId === a.id
+                              ? 'border-[#1D4ED8] ring-2 ring-blue-200 bg-blue-50/30'
+                              : 'border-slate-200'
+                          }`}
+                        >
                           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                             <div>
                               <p className="text-xs text-slate-500 font-medium">
@@ -1131,7 +1506,11 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                         return (
                           <div
                             key={fee.id}
-                            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
+                            className={`bg-white border rounded-xl p-5 sm:p-6 transition-colors ${
+                              highlightedFeeId === fee.id
+                                ? 'border-[#1D4ED8] ring-2 ring-blue-200 bg-blue-50/30'
+                                : 'border-slate-200'
+                            }`}
                           >
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
                               <div>
@@ -1280,10 +1659,26 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
               {/* 7. NOTIFICATIONS */}
               {section === 'notifications' && (
                 <div className="bg-white border border-slate-200 rounded-xl overflow-hidden animate-fade-up">
-                  <div className="px-5 py-4 border-b border-slate-200">
-                    <h2 className="font-display text-lg font-bold text-[#0B192C]">
-                      Notifications
-                    </h2>
+                  <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-[#0B192C]">
+                        Notifications
+                        {unreadCount > 0 ? ` (${unreadCount} unread)` : ''}
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Updates appear automatically in real time. Click any notification to mark it read and open the linked item.
+                      </p>
+                    </div>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={markingAll}
+                        onClick={() => void markAllNotificationsRead()}
+                        className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg transition-colors shrink-0"
+                      >
+                        {markingAll ? 'Updating...' : 'Mark All as Read'}
+                      </button>
+                    )}
                   </div>
                   {notifications.length === 0 ? (
                     <p className="p-8 text-sm text-slate-500 text-center">
@@ -1291,31 +1686,53 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-100">
-                      {notifications.map((n) => (
-                        <div
-                          key={n.id}
-                          className={`p-5 flex items-start justify-between gap-4 ${
-                            !n.read && n.authUid !== 'ALL' ? 'bg-blue-50/50' : ''
-                          }`}
-                        >
-                          <div>
-                            <p className="text-sm font-bold text-[#0B192C]">{n.title}</p>
-                            <p className="mt-1 text-sm text-slate-600">{n.message}</p>
-                            <p className="mt-1.5 text-xs text-slate-400">
-                              {formatTimestamp(n.createdAt)} · {n.type}
-                            </p>
-                          </div>
-                          {!n.read && n.authUid !== 'ALL' && (
+                      {notifications.map((n) => {
+                        const isUnread = !isNotificationRead(n);
+                        return (
+                          <div
+                            key={n.id}
+                            className={`p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition-colors ${
+                              isUnread ? 'bg-blue-50/60' : 'bg-white'
+                            }`}
+                          >
                             <button
                               type="button"
-                              onClick={() => markNotificationRead(n)}
-                              className="text-xs font-medium text-[#1D4ED8] hover:underline shrink-0"
+                              onClick={() => void openNotificationItem(n)}
+                              className="text-left flex-1 min-w-0"
                             >
-                              Mark read
+                              <div className="flex items-center gap-2 text-xs text-slate-500">
+                                {isUnread && (
+                                  <span className="w-2 h-2 rounded-full bg-[#DC2626] shrink-0" aria-label="Unread" />
+                                )}
+                                <span className="font-semibold text-[#1D4ED8]">
+                                  {getNotificationTypeLabel(n.type)}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono">{formatTimestampDateTime(n.createdAt)}</span>
+                                <span aria-hidden="true">·</span>
+                                <span className={isUnread ? 'font-semibold text-[#DC2626]' : 'text-slate-400'}>
+                                  {isUnread ? 'Unread' : 'Read'}
+                                </span>
+                              </div>
+                              <p className={`mt-1 text-sm ${isUnread ? 'font-bold text-[#0B192C]' : 'font-semibold text-slate-800'}`}>
+                                {n.title}
+                              </p>
+                              <p className="mt-1 text-sm text-slate-600">{n.message}</p>
                             </button>
-                          )}
-                        </div>
-                      ))}
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isUnread && (
+                                <button
+                                  type="button"
+                                  onClick={() => void markNotificationRead(n)}
+                                  className="px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded-lg"
+                                >
+                                  Mark as Read
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

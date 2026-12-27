@@ -372,6 +372,8 @@ export async function adminApprovePayment(params: {
       message: `Your payment of Rs. ${payment.amount.toLocaleString('en-PK')} (${payment.method === 'jazzcash' ? 'JazzCash' : 'EasyPaisa'}, TID: ${payment.transactionId}) for ${payment.monthLabel} has been approved. Remaining balance: Rs. ${newRemaining.toLocaleString('en-PK')}.`,
       type: 'payment',
       read: false,
+      relatedId: payment.feeId,
+      relatedType: 'fee',
       createdBy: adminUid,
       createdAt: serverTimestamp(),
     });
@@ -433,6 +435,8 @@ export async function adminRejectPayment(params: {
       message: `Your payment submission (TID: ${payment.transactionId}) for ${payment.monthLabel} was rejected. Reason: ${cleanReason}`,
       type: 'payment',
       read: false,
+      relatedId: payment.feeId,
+      relatedType: 'fee',
       createdBy: adminUid,
       createdAt: serverTimestamp(),
     });

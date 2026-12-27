@@ -13,6 +13,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  UserCog,
   UserPlus,
   Users,
   X,
@@ -48,6 +49,7 @@ import {
   PaymentVerificationSection,
   ReportsSection,
 } from '../components/admin/AdminPaymentsAndReports';
+import { StaffManagementSection } from '../components/admin/StaffManagementSection';
 import { useAuth } from '../context/AuthContext';
 import {
   OperationType,
@@ -61,6 +63,8 @@ import {
   loadInstituteSettings,
   seedStarterCourses,
 } from '../lib/firestoreService';
+import { ROLE_META } from '../lib/staffConfig';
+import { logStaffActivity } from '../lib/staffService';
 import type {
   AppRoute,
   Assignment,
@@ -105,7 +109,8 @@ type AdminSection =
   | 'payments'
   | 'notifications'
   | 'reports'
-  | 'settings';
+  | 'settings'
+  | 'staff';
 
 const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -119,11 +124,12 @@ const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDas
   { id: 'payments', label: 'Payment Verification', icon: ShieldCheck },
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'reports', label: 'Reports', icon: FileBarChart2 },
+  { id: 'staff', label: 'Staff Management', icon: UserCog },
   { id: 'settings', label: 'Institute Settings', icon: Settings },
 ];
 
 export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) => void }) {
-  const { user, signOutUser } = useAuth();
+  const { user, isOwner, staffRole, can, auditActor, signOutUser } = useAuth();
   const [section, setSection] = useState<AdminSection>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -218,17 +224,85 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     window.setTimeout(() => setToast(''), 4500);
   };
 
+  const canSeeStudents = can('viewStudents');
+  const canAddStudents = can('addStudents');
+  const canEditStudents = can('editStudents');
+  const canManageBatches = can('manageBatches');
+  const canSeeAttendance = can('viewAttendance') || can('markAttendance');
+  const canMarkAttendance = can('markAttendance');
+  const canManageAssignments = can('manageAssignments');
+  const canSeeFees = can('viewFees') || can('manageFees') || can('approvePayments') || can('accessReports');
+  const canManageFees = can('manageFees');
+  const canApprovePayments = can('approvePayments');
+  const canSendNotifications = can('sendNotifications');
+  const canAccessReports = can('accessReports');
+  const canAccessSettings = can('accessSettings');
+
+  const allowedNav = useMemo(() => {
+    return ADMIN_NAV.filter((item) => {
+      switch (item.id) {
+        case 'dashboard':
+        case 'batches':
+          return true;
+        case 'students':
+          return canSeeStudents;
+        case 'add-student':
+          return canAddStudents;
+        case 'courses':
+          return canManageBatches;
+        case 'attendance':
+          return canSeeAttendance;
+        case 'assignments':
+          return canManageAssignments;
+        case 'fees':
+          return can('viewFees') || canManageFees;
+        case 'payments':
+          return can('viewFees') || canApprovePayments;
+        case 'notifications':
+          return canSendNotifications;
+        case 'reports':
+          return canAccessReports;
+        case 'staff':
+          return isOwner;
+        case 'settings':
+          return canAccessSettings;
+        default:
+          return false;
+      }
+    });
+  }, [
+    can,
+    canSeeStudents,
+    canAddStudents,
+    canManageBatches,
+    canSeeAttendance,
+    canManageAssignments,
+    canManageFees,
+    canApprovePayments,
+    canSendNotifications,
+    canAccessReports,
+    canAccessSettings,
+    isOwner,
+  ]);
+
+  // Redirect back to dashboard immediately if Owner revokes a permission for the active tab
+  useEffect(() => {
+    if (!allowedNav.some((item) => item.id === section)) {
+      setSection('dashboard');
+    }
+  }, [allowedNav, section]);
+
   const loadAll = useCallback(async () => {
     if (!user) return;
     setLoading(true);
     try {
       const [
         cfg,
-        stSnap,
         cSnap,
         bSnap,
-        aSnap,
         asgSnap,
+        stSnap,
+        aSnap,
         subSnap,
         feeSnap,
         paySnap,
@@ -237,46 +311,50 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         mSnap,
       ] = await Promise.all([
         loadInstituteSettings(),
-        getDocs(query(collection(db, 'students'), limit(300))),
         getDocs(query(collection(db, 'courses'), limit(100))),
         getDocs(query(collection(db, 'batches'), limit(100))),
-        getDocs(query(collection(db, 'attendance'), limit(500))),
         getDocs(query(collection(db, 'assignments'), limit(150))),
-        getDocs(query(collection(db, 'submissions'), limit(300))),
-        getDocs(query(collection(db, 'feeRecords'), limit(500))),
-        getDocs(query(collection(db, 'payments'), limit(300))),
-        getDocs(query(collection(db, 'notifications'), limit(150))),
-        getDocs(query(collection(db, 'passwordResetRequests'), limit(100))),
-        getDocs(query(collection(db, 'contactMessages'), limit(100))),
+        canSeeStudents ? getDocs(query(collection(db, 'students'), limit(300))) : Promise.resolve(null),
+        canSeeAttendance ? getDocs(query(collection(db, 'attendance'), limit(500))) : Promise.resolve(null),
+        canManageAssignments ? getDocs(query(collection(db, 'submissions'), limit(300))) : Promise.resolve(null),
+        canSeeFees ? getDocs(query(collection(db, 'feeRecords'), limit(500))) : Promise.resolve(null),
+        canSeeFees ? getDocs(query(collection(db, 'payments'), limit(300))) : Promise.resolve(null),
+        canSendNotifications ? getDocs(query(collection(db, 'notifications'), limit(150))) : Promise.resolve(null),
+        canSendNotifications ? getDocs(query(collection(db, 'passwordResetRequests'), limit(100))) : Promise.resolve(null),
+        canSendNotifications ? getDocs(query(collection(db, 'contactMessages'), limit(100))) : Promise.resolve(null),
       ]);
 
       setSettings(cfg);
-      setStudents(
-        stSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Student, 'id'>) }))
-          .sort((a, b) => a.studentId.localeCompare(b.studentId))
-      );
       setCourses(cSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) })));
       setBatches(bSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Batch, 'id'>) })));
-      setAttendance(aSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) })));
       setAssignments(asgSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Assignment, 'id'>) })));
-      setSubmissions(subSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) })));
-      setFees(feeSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FeeRecord, 'id'>) })));
-      setPayments(
-        paySnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Payment, 'id'>) }))
-          .sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''))
+      setStudents(
+        stSnap
+          ? stSnap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<Student, 'id'>) }))
+              .sort((a, b) => a.studentId.localeCompare(b.studentId))
+          : []
       );
-      setNotifications(nSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) })));
-      setResetRequests(rSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PasswordResetRequest, 'id'>) })));
-      setContactMessages(mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ContactMessage, 'id'>) })));
+      setAttendance(aSnap ? aSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) })) : []);
+      setSubmissions(subSnap ? subSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Submission, 'id'>) })) : []);
+      setFees(feeSnap ? feeSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FeeRecord, 'id'>) })) : []);
+      setPayments(
+        paySnap
+          ? paySnap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<Payment, 'id'>) }))
+              .sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''))
+          : []
+      );
+      setNotifications(nSnap ? nSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) })) : []);
+      setResetRequests(rSnap ? rSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PasswordResetRequest, 'id'>) })) : []);
+      setContactMessages(mSnap ? mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ContactMessage, 'id'>) })) : []);
     } catch (err) {
       console.error('Admin load error:', err);
       showToast('Some data could not be loaded. Check database permissions.');
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [user, canSeeStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications]);
 
   useEffect(() => {
     void loadAll();
@@ -456,6 +534,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       }
 
       await batch.commit();
+      await logStaffActivity(auditActor, {
+        action: 'student_created',
+        targetType: 'students',
+        targetId: newId,
+        details: `Enrolled new student ${newSt.fullName.trim()} (${newId}) in ${selectedCourse?.title || 'General Program'}.`,
+      });
 
       setNewSt({
         fullName: '',
@@ -474,7 +558,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       });
       setNewStPhoto(null);
       showToast(`Student enrolled with ID ${newId}.${authNote}`);
-      setSection('students');
+      setSection(canSeeStudents ? 'students' : 'dashboard');
       await loadAll();
     } catch (err) {
       setAddStError(err instanceof Error ? err.message : 'Unable to create student.');
@@ -504,6 +588,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         status: editingStudent.status,
         updatedAt: serverTimestamp(),
       });
+      await logStaffActivity(auditActor, {
+        action: 'student_updated',
+        targetType: 'students',
+        targetId: editingStudent.id,
+        details: `Updated record for ${editingStudent.fullName.trim()} (${editingStudent.studentId}).`,
+      });
       setEditingStudent(null);
       showToast('Student record updated.');
       await loadAll();
@@ -517,6 +607,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     await updateDoc(doc(db, 'students', s.id), {
       status: nextStatus,
       updatedAt: serverTimestamp(),
+    });
+    await logStaffActivity(auditActor, {
+      action: 'student_status_changed',
+      targetType: 'students',
+      targetId: s.id,
+      details: `Marked student ${s.fullName} (${s.studentId}) as ${nextStatus}.`,
     });
     showToast(`${s.fullName} marked as ${nextStatus}.`);
     await loadAll();
@@ -537,6 +633,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       status: 'active',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+    await logStaffActivity(auditActor, {
+      action: 'course_created',
+      targetType: 'courses',
+      targetId: id,
+      details: `Created course "${courseForm.title.trim()}" (${courseForm.code.trim().toUpperCase()}).`,
     });
     setCourseModalOpen(false);
     setCourseForm({
@@ -571,6 +673,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       status: 'active',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+    await logStaffActivity(auditActor, {
+      action: 'batch_created',
+      targetType: 'batches',
+      targetId: id,
+      details: `Created batch "${batchForm.name.trim()}" for ${course.title}.`,
     });
     setBatchModalOpen(false);
     showToast('Batch created.');
@@ -617,6 +725,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       }
       if (count > 0) {
         await batch.commit();
+        await logStaffActivity(auditActor, {
+          action: 'attendance_saved',
+          targetType: 'attendance',
+          targetId: attDate,
+          details: `Saved attendance for ${count} student(s) on ${attDate}.`,
+        });
         showToast(`Attendance saved for ${count} students (${attDate}).`);
         await loadAll();
       } else {
@@ -643,13 +757,26 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       }
       const crs = courses.find((c) => c.id === asgForm.courseId);
       const bch = batches.find((b) => b.id === asgForm.batchId);
+      const targetCourseId = crs?.id || 'ALL';
+      const targetBatchId = bch?.id || 'ALL';
+      const cleanTitle = asgForm.title.trim().slice(0, 160);
       const id = generateDocId('asg');
-      await setDoc(doc(db, 'assignments', id), {
-        title: asgForm.title.trim().slice(0, 160),
+
+      const matchingStudents = students.filter(
+        (s) =>
+          s.status === 'active' &&
+          Boolean(s.authUid) &&
+          (targetCourseId === 'ALL' || s.courseId === targetCourseId) &&
+          (targetBatchId === 'ALL' || s.batchId === targetBatchId)
+      );
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'assignments', id), {
+        title: cleanTitle,
         description: asgForm.description.trim().slice(0, 2000),
-        courseId: crs?.id || 'ALL',
+        courseId: targetCourseId,
         courseName: crs?.title || 'All Courses',
-        batchId: bch?.id || 'ALL',
+        batchId: targetBatchId,
         batchName: bch?.name || 'All Batches',
         dueDate: asgForm.dueDate,
         maxMarks: Math.max(1, Math.round(Number(asgForm.maxMarks) || 100)),
@@ -659,10 +786,40 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+
+      // Notify only students belonging to the targeted course/batch
+      matchingStudents.slice(0, 400).forEach((s) => {
+        const ntfId = generateDocId('ntf');
+        batch.set(doc(db, 'notifications', ntfId), {
+          studentId: s.studentId,
+          authUid: s.authUid,
+          title: `New Assignment: ${cleanTitle}`.slice(0, 140),
+          message: `Assignment "${cleanTitle}" has been posted for ${bch?.name || crs?.title || 'your batch'}. Submission deadline: ${asgForm.dueDate}.`.slice(0, 600),
+          type: 'assignment',
+          read: false,
+          relatedId: id,
+          relatedType: 'assignment',
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      });
+
+      await batch.commit();
+      await logStaffActivity(auditActor, {
+        action: 'assignment_created',
+        targetType: 'assignments',
+        targetId: id,
+        details: `Published assignment "${cleanTitle}" (${bch?.name || 'All Batches'}), due ${asgForm.dueDate}.`,
+      });
+
       setAsgModalOpen(false);
       setAsgFile(null);
       setAsgForm({ title: '', description: '', courseId: 'ALL', batchId: 'ALL', dueDate: currentDateKey(), maxMarks: '100' });
-      showToast('Assignment published.');
+      showToast(
+        matchingStudents.length > 0
+          ? `Assignment published and ${matchingStudents.length} student(s) in this batch notified.`
+          : 'Assignment published.'
+      );
       await loadAll();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to publish assignment.');
@@ -688,8 +845,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       message: `Your submission for "${gradeTarget.assignmentTitle}" scored ${marks}/${gradeTarget.maxMarks}.`,
       type: 'assignment',
       read: false,
+      relatedId: gradeTarget.assignmentId,
+      relatedType: 'assignment',
       createdBy: user.uid,
       createdAt: serverTimestamp(),
+    });
+    await logStaffActivity(auditActor, {
+      action: 'submission_graded',
+      targetType: 'submissions',
+      targetId: gradeTarget.id,
+      details: `Graded ${gradeTarget.studentName} on "${gradeTarget.assignmentTitle}": ${marks}/${gradeTarget.maxMarks}.`,
     });
     setGradeTarget(null);
     showToast('Submission graded and student notified.');
@@ -698,6 +863,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
   const handleSeedCourses = async () => {
     await seedStarterCourses();
+    await logStaffActivity(auditActor, {
+      action: 'courses_seeded',
+      targetType: 'courses',
+      details: 'Loaded starter institute courses into Firestore.',
+    });
     showToast('Starter institute courses added to Firestore.');
     await loadAll();
   };
@@ -744,7 +914,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         </div>
 
         <nav className="flex-1 p-2.5 space-y-0.5 overflow-y-auto">
-          {ADMIN_NAV.map((item) => {
+          {allowedNav.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
             return (
@@ -803,9 +973,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {ADMIN_NAV.find((n) => n.id === section)?.label}
             </h1>
           </div>
-          <span className="hidden sm:block text-xs font-mono text-slate-500 truncate max-w-[240px]">
-            {user?.email}
-          </span>
+          <div className="hidden sm:flex items-center gap-2.5 min-w-0">
+            {staffRole && (
+              <span className={`text-[11px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${ROLE_META[staffRole].badgeClass}`}>
+                {ROLE_META[staffRole].label}
+              </span>
+            )}
+            <span className="text-xs font-mono text-slate-500 truncate max-w-[220px]">
+              {user?.email}
+            </span>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
@@ -827,7 +1004,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 1. DASHBOARD OVERVIEW */}
               {section === 'dashboard' && (
                 <div className="space-y-6 animate-fade-up">
-                  {courses.length === 0 && (
+                  {courses.length === 0 && canManageBatches && (
                     <div className="bg-blue-50 border border-blue-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div>
                         <h3 className="font-display text-base font-bold text-[#0B192C]">
@@ -849,12 +1026,12 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     {[
-                      { label: 'Total Students', value: stats.totalStudents, sub: `${stats.activeStudents} active` },
+                      { label: 'Total Students', value: canSeeStudents ? stats.totalStudents : '—', sub: canSeeStudents ? `${stats.activeStudents} active` : 'Restricted' },
                       { label: 'Total Courses', value: stats.totalCourses, sub: `${batches.length} batches` },
-                      { label: 'Today Attendance', value: `${stats.presentToday} P`, sub: `${stats.absentToday} absent` },
-                      { label: 'Monthly Fee Expected', value: formatPKR(stats.expectedFee), sub: formatMonthLabel(currentMonthKey()), mono: true },
-                      { label: 'Total Fees Collected', value: formatPKR(stats.collectedFee), sub: 'Approved payments', mono: true, color: 'text-emerald-700' },
-                      { label: 'Outstanding Fees', value: formatPKR(stats.outstandingFee), sub: `${stats.pendingPayments} pending review`, mono: true, color: 'text-red-700' },
+                      { label: 'Today Attendance', value: canSeeAttendance ? `${stats.presentToday} P` : '—', sub: canSeeAttendance ? `${stats.absentToday} absent` : 'Restricted' },
+                      { label: 'Monthly Fee Expected', value: canSeeFees ? formatPKR(stats.expectedFee) : '—', sub: canSeeFees ? formatMonthLabel(currentMonthKey()) : 'Restricted', mono: true },
+                      { label: 'Total Fees Collected', value: canSeeFees ? formatPKR(stats.collectedFee) : '—', sub: canSeeFees ? 'Approved payments' : 'Restricted', mono: true, color: 'text-emerald-700' },
+                      { label: 'Outstanding Fees', value: canSeeFees ? formatPKR(stats.outstandingFee) : '—', sub: canSeeFees ? `${stats.pendingPayments} pending review` : 'Restricted', mono: true, color: 'text-red-700' },
                     ].map((card) => (
                       <div key={card.label} className="bg-white border border-slate-200 rounded-xl p-5">
                         <p className="text-xs font-medium text-slate-500">{card.label}</p>
@@ -872,7 +1049,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       <h3 className="font-display text-base font-bold text-[#0B192C] mb-4">
                         Monthly Fee Expected vs Collected (PKR)
                       </h3>
-                      {feeChartData.length === 0 ? (
+                      {!canSeeFees ? (
+                        <p className="py-16 text-center text-sm text-slate-500">
+                          Fee analytics are visible only to staff with fee permissions.
+                        </p>
+                      ) : feeChartData.length === 0 ? (
                         <p className="py-16 text-center text-sm text-slate-500">
                           Generate monthly fees to view fee collection trends here.
                         </p>
@@ -896,48 +1077,67 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       <h3 className="font-display text-base font-bold text-[#0B192C] mb-2">
                         Quick Actions
                       </h3>
-                      <button
-                        type="button"
-                        onClick={() => setSection('add-student')}
-                        className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg text-left"
-                      >
-                        + Enroll New Student
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSection('payments')}
-                        className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
-                      >
-                        Review Pending Payments ({stats.pendingPayments})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSection('attendance')}
-                        className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
-                      >
-                        Mark Today&apos;s Attendance
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSection('fees')}
-                        className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
-                      >
-                        Manage Monthly Fees
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSection('settings')}
-                        className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
-                      >
-                        Configure JazzCash / EasyPaisa
-                      </button>
+                      {canAddStudents && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('add-student')}
+                          className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg text-left"
+                        >
+                          + Enroll New Student
+                        </button>
+                      )}
+                      {(can('viewFees') || canApprovePayments) && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('payments')}
+                          className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
+                        >
+                          Review Pending Payments ({stats.pendingPayments})
+                        </button>
+                      )}
+                      {canMarkAttendance && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('attendance')}
+                          className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
+                        >
+                          Mark Today&apos;s Attendance
+                        </button>
+                      )}
+                      {(can('viewFees') || canManageFees) && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('fees')}
+                          className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
+                        >
+                          Manage Monthly Fees
+                        </button>
+                      )}
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('staff')}
+                          className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
+                        >
+                          Manage Staff &amp; Permissions
+                        </button>
+                      )}
+                      {canAccessSettings && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('settings')}
+                          className="w-full py-2.5 px-4 text-sm font-medium text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg text-left"
+                        >
+                          Configure JazzCash / EasyPaisa
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
               )}
 
               {/* 2. STUDENT MANAGEMENT */}
-              {section === 'students' && (
+              {section === 'students' && canSeeStudents && (
                 <div className="space-y-4 animate-fade-up">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="relative max-w-sm w-full">
@@ -950,14 +1150,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                         className="w-full pl-9 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                       />
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setSection('add-student')}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
-                    >
-                      <Plus className="w-4 h-4" />
-                      Add Student
-                    </button>
+                    {canAddStudents && (
+                      <button
+                        type="button"
+                        onClick={() => setSection('add-student')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Add Student
+                      </button>
+                    )}
                   </div>
 
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1027,20 +1229,26 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                                   </span>
                                 </td>
                                 <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingStudent({ ...s })}
-                                    className="text-xs font-medium text-[#1D4ED8] hover:underline"
-                                  >
-                                    Edit
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleStudentStatus(s)}
-                                    className="text-xs font-medium text-slate-600 hover:text-red-700"
-                                  >
-                                    {s.status === 'active' ? 'Deactivate' : 'Activate'}
-                                  </button>
+                                  {canEditStudents ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingStudent({ ...s })}
+                                        className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleStudentStatus(s)}
+                                        className="text-xs font-medium text-slate-600 hover:text-red-700"
+                                      >
+                                        {s.status === 'active' ? 'Deactivate' : 'Activate'}
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <span className="text-xs text-slate-400">View only</span>
+                                  )}
                                 </td>
                               </tr>
                             ))}
@@ -1053,7 +1261,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               )}
 
               {/* 3. ADD STUDENT */}
-              {section === 'add-student' && (
+              {section === 'add-student' && canAddStudents && (
                 <form
                   onSubmit={handleAddStudent}
                   className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 max-w-4xl space-y-5 animate-fade-up"
@@ -1245,7 +1453,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               )}
 
               {/* 4. COURSES */}
-              {section === 'courses' && (
+              {section === 'courses' && canManageBatches && (
                 <div className="space-y-4 animate-fade-up">
                   <div className="flex justify-between items-center">
                     <p className="text-sm text-slate-600">Courses automatically appear on the public homepage.</p>
@@ -1287,16 +1495,18 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 5. BATCHES */}
               {section === 'batches' && (
                 <div className="space-y-4 animate-fade-up">
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => setBatchModalOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
-                    >
-                      <Plus className="w-4 h-4" />
-                      Add Batch
-                    </button>
-                  </div>
+                  {canManageBatches && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setBatchModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Add Batch
+                      </button>
+                    </div>
+                  )}
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                     {batches.length === 0 ? (
                       <p className="p-8 text-sm text-slate-500 text-center">No batches created yet.</p>
@@ -1331,7 +1541,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               )}
 
               {/* 6. ATTENDANCE */}
-              {section === 'attendance' && (
+              {section === 'attendance' && canSeeAttendance && (
                 <div className="space-y-4 animate-fade-up">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-3">
@@ -1352,14 +1562,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                         ))}
                       </select>
                     </div>
-                    <button
-                      type="button"
-                      disabled={attSaving}
-                      onClick={handleSaveAttendance}
-                      className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
-                    >
-                      {attSaving ? 'Saving...' : 'Save Attendance'}
-                    </button>
+                    {canMarkAttendance && (
+                      <button
+                        type="button"
+                        disabled={attSaving}
+                        onClick={handleSaveAttendance}
+                        className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                      >
+                        {attSaving ? 'Saving...' : 'Save Attendance'}
+                      </button>
+                    )}
                   </div>
 
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1396,8 +1608,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                                         <button
                                           key={st}
                                           type="button"
+                                          disabled={!canMarkAttendance}
                                           onClick={() => setAttDraft((prev) => ({ ...prev, [s.studentId]: st }))}
-                                          className={`px-3 py-1 text-xs font-semibold rounded-md border capitalize transition-colors ${
+                                          className={`px-3 py-1 text-xs font-semibold rounded-md border capitalize transition-colors disabled:opacity-60 ${
                                             active ? activeColors : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                                           }`}
                                         >
@@ -1417,7 +1630,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               )}
 
               {/* 7. ASSIGNMENTS */}
-              {section === 'assignments' && (
+              {section === 'assignments' && canManageAssignments && (
                 <div className="space-y-6 animate-fade-up">
                   <div className="flex justify-between items-center">
                     <p className="text-sm text-slate-600">Create assignments and review student submissions.</p>
@@ -1507,13 +1720,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               )}
 
               {/* 8. FEES MANAGEMENT */}
-              {section === 'fees' && (
+              {section === 'fees' && (can('viewFees') || canManageFees) && (
                 <FeesManagementSection
                   fees={fees}
                   students={students}
                   payments={payments}
                   settings={settings}
                   selectedMonth={selectedMonth}
+                  canManageFees={canManageFees}
+                  actor={auditActor}
                   onChangeMonth={setSelectedMonth}
                   onRefresh={loadAll}
                   onToast={showToast}
@@ -1521,30 +1736,34 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               )}
 
               {/* 9. PAYMENT VERIFICATION */}
-              {section === 'payments' && user && (
+              {section === 'payments' && user && (can('viewFees') || canApprovePayments) && (
                 <PaymentVerificationSection
                   payments={payments}
                   adminUid={user.uid}
+                  canApprovePayments={canApprovePayments}
+                  actor={auditActor}
                   onRefresh={loadAll}
                   onToast={showToast}
                 />
               )}
 
               {/* 10. NOTIFICATIONS */}
-              {section === 'notifications' && user && (
+              {section === 'notifications' && user && canSendNotifications && (
                 <AdminNotificationsSection
                   students={students}
+                  fees={fees}
                   notifications={notifications}
                   resetRequests={resetRequests}
                   contactMessages={contactMessages}
                   adminUid={user.uid}
+                  actor={auditActor}
                   onRefresh={loadAll}
                   onToast={showToast}
                 />
               )}
 
               {/* 11. REPORTS */}
-              {section === 'reports' && (
+              {section === 'reports' && canAccessReports && (
                 <ReportsSection
                   students={students}
                   attendance={attendance}
@@ -1555,10 +1774,20 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                 />
               )}
 
-              {/* 12. INSTITUTE SETTINGS */}
-              {section === 'settings' && (
+              {/* 12. STAFF MANAGEMENT (Owner Only) */}
+              {section === 'staff' && isOwner && auditActor && (
+                <StaffManagementSection
+                  owner={auditActor}
+                  isOwner={isOwner}
+                  onToast={showToast}
+                />
+              )}
+
+              {/* 13. INSTITUTE SETTINGS */}
+              {section === 'settings' && canAccessSettings && (
                 <InstituteSettingsSection
                   settings={settings}
+                  actor={auditActor}
                   onSaved={(s) => setSettings(s)}
                   onToast={showToast}
                 />
