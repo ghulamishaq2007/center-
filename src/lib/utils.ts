@@ -240,3 +240,84 @@ export function isValidHttpOrUploadUrl(url: string | undefined): boolean {
     url.startsWith('https://')
   );
 }
+
+export const SUBMISSION_FILE_SCHEME = 'firestore-submission://';
+
+export function isSubmissionFileRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(SUBMISSION_FILE_SCHEME));
+}
+
+export function getSubmissionFileId(url: string | undefined): string {
+  if (!url || !url.startsWith(SUBMISSION_FILE_SCHEME)) return '';
+  return url.slice(SUBMISSION_FILE_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
+export function isValidSubmissionFileUrl(url: string | undefined): boolean {
+  return isValidHttpOrUploadUrl(url) || isSubmissionFileRef(url);
+}
+
+export function getSubmissionStatusMeta(status: string): {
+  label: string;
+  bg: string;
+  text: string;
+  border: string;
+} {
+  switch (status) {
+    case 'graded':
+      return {
+        label: 'Approved / Graded',
+        bg: 'bg-emerald-50',
+        text: 'text-emerald-800',
+        border: 'border-emerald-200',
+      };
+    case 'needs_correction':
+    case 'resubmit':
+      return {
+        label: 'Correction Requested',
+        bg: 'bg-amber-50',
+        text: 'text-amber-800',
+        border: 'border-amber-200',
+      };
+    case 'under_review':
+      return {
+        label: 'Under Review',
+        bg: 'bg-blue-50',
+        text: 'text-blue-800',
+        border: 'border-blue-200',
+      };
+    default:
+      return {
+        label: 'Submitted',
+        bg: 'bg-blue-50',
+        text: 'text-blue-800',
+        border: 'border-blue-200',
+      };
+  }
+}
+
+export function isImageFile(url?: string, fileType?: string, fileName?: string): boolean {
+  if (fileType && fileType.toLowerCase().startsWith('image/')) return true;
+  if (fileType && fileType.toLowerCase() === 'image') return true;
+  const target = (url || fileName || '').split('?')[0].toLowerCase();
+  return target.endsWith('.jpg') || target.endsWith('.jpeg') || target.endsWith('.png');
+}
+
+export function isPdfFile(url?: string, fileType?: string, fileName?: string): boolean {
+  if (fileType && fileType.toLowerCase().includes('pdf')) return true;
+  const target = (url || fileName || '').split('?')[0].toLowerCase();
+  return target.endsWith('.pdf');
+}
+
+export function buildUploadDownloadUrl(url: string, fileName?: string): string {
+  if (!url.startsWith('/api/uploads/')) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  const cleanName = (fileName || 'submission').replace(/[^a-zA-Z0-9._\- ]/g, '_').slice(0, 120);
+  return `${url}${sep}download=1&name=${encodeURIComponent(cleanName)}`;
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+

@@ -208,8 +208,11 @@
         "batchId": { "type": "string", "maxLength": 128 },
         "fileUrl": { "type": "string", "maxLength": 300 },
         "fileName": { "type": "string", "maxLength": 180 },
+        "fileType": { "type": "string", "maxLength": 100 },
+        "submissionDate": { "type": "string", "maxLength": 20 },
+        "submissionTime": { "type": "string", "maxLength": 20 },
         "notes": { "type": "string", "maxLength": 600 },
-        "status": { "type": "string", "enum": ["submitted", "graded", "resubmit"] },
+        "status": { "type": "string", "enum": ["submitted", "under_review", "graded", "resubmit", "needs_correction"] },
         "marks": { "type": "number" },
         "maxMarks": { "type": "number" },
         "feedback": { "type": "string", "maxLength": 600 },
@@ -217,6 +220,26 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["assignmentId", "assignmentTitle", "studentId", "authUid", "studentName", "fileUrl", "fileName", "status", "maxMarks", "createdAt", "updatedAt"]
+    },
+    "SubmissionFile": {
+      "title": "SubmissionFile",
+      "description": "Fallback encoded assignment submission file stored in Firestore when static hosting (such as Netlify) has no /api/uploads server.",
+      "type": "object",
+      "properties": {
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 32 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "courseId": { "type": "string", "maxLength": 128 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "application/pdf"] },
+        "fileType": { "type": "string", "enum": ["image", "pdf"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assignmentId", "studentId", "authUid", "courseId", "batchId", "fileName", "mimeType", "fileType", "size", "dataUrl", "createdAt", "updatedAt"]
     },
     "FeeRecord": {
       "title": "FeeRecord",
@@ -481,6 +504,7 @@
     "/attendance/{recordId}": { "schema": "AttendanceRecord", "description": "Daily attendance logs" },
     "/assignments/{assignmentId}": { "schema": "Assignment", "description": "Course and batch assignments" },
     "/submissions/{submissionId}": { "schema": "Submission", "description": "Student assignment submissions" },
+    "/submissionFiles/{submissionId}": { "schema": "SubmissionFile", "description": "Fallback assignment submission files for static hosting without Express uploads" },
     "/feeRecords/{feeId}": { "schema": "FeeRecord", "description": "Monthly fee records per student" },
     "/payments/{paymentId}": { "schema": "Payment", "description": "Manual payment proofs" },
     "/transactionIds/{txKey}": { "schema": "TransactionIdLock", "description": "Unique transaction ID locks" },

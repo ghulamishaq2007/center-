@@ -128,7 +128,7 @@ export interface Assignment {
   updatedAt?: unknown;
 }
 
-export type SubmissionStatus = 'submitted' | 'graded' | 'resubmit';
+export type SubmissionStatus = 'submitted' | 'under_review' | 'graded' | 'resubmit' | 'needs_correction';
 
 export interface Submission {
   id: string;
@@ -141,6 +141,9 @@ export interface Submission {
   batchId?: string;
   fileUrl: string;
   fileName: string;
+  fileType?: string;
+  submissionDate?: string;
+  submissionTime?: string;
   notes?: string;
   status: SubmissionStatus;
   marks?: number;

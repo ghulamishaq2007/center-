@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   History,
   LayoutDashboard,
   LogOut,
@@ -37,9 +38,17 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { BrandMark } from '../components/BrandMark';
 import { FeeReceiptModal } from '../components/FeeReceiptModal';
 import { Modal } from '../components/Modal';
+import { SubmissionFileActionLink } from '../components/SubmissionFileLink';
 import { useAuth } from '../context/AuthContext';
-import { OperationType, db, handleFirestoreError, uploadFileSecurely } from '../lib/firebase';
+import {
+  OperationType,
+  UploadUnavailableHtmlError,
+  db,
+  handleFirestoreError,
+  uploadFileSecurely,
+} from '../lib/firebase';
 import { loadInstituteSettings, submitManualPaymentProof } from '../lib/firestoreService';
+import { uploadSubmissionFileToFirestore } from '../lib/submissionFiles';
 import type {
   AppRoute,
   Assignment,
@@ -55,13 +64,18 @@ import {
   INSTITUTE_NAME,
   currentDateKey,
   currentMonthKey,
+  formatFileSize,
   formatMonthLabel,
   formatPKR,
   formatTimestampDateTime,
+  getSubmissionStatusMeta,
+  isImageFile,
+  isPdfFile,
   getAttendanceStatusMeta,
   getFeeStatusMeta,
   getPaymentStatusMeta,
   isValidHttpOrUploadUrl,
+  isValidSubmissionFileUrl,
   maskCnic,
 } from '../lib/utils';
 
@@ -146,8 +160,28 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
   const [submitAssignment, setSubmitAssignment] = useState<Assignment | null>(null);
   const [submitNotes, setSubmitNotes] = useState('');
   const [submitFile, setSubmitFile] = useState<File | null>(null);
+  const [submitPreviewUrl, setSubmitPreviewUrl] = useState<string | null>(null);
   const [submitBusy, setSubmitBusy] = useState(false);
+  const submitInFlightRef = useRef(false);
   const [submitError, setSubmitError] = useState('');
+  const [submitSuccess, setSubmitSuccess] = useState<{
+    assignmentTitle: string;
+    submissionDate: string;
+    submissionTime: string;
+    fileName: string;
+    fileUrl: string;
+    statusLabel: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!submitFile || !submitFile.type.startsWith('image/')) {
+      setSubmitPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(submitFile);
+    setSubmitPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [submitFile]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -489,32 +523,112 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
     }
   };
 
+  const validateSubmissionFile = (file: File): string | null => {
+    const ext = file.name.toLowerCase().split('.').pop() || '';
+    const allowedExt = ['jpg', 'jpeg', 'png', 'pdf'];
+    const allowedMime = ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'];
+    if (!allowedExt.includes(ext) && !allowedMime.includes((file.type || '').toLowerCase())) {
+      return 'Only JPG, JPEG, PNG, and PDF files are allowed.';
+    }
+    if (file.size === 0) {
+      return 'The selected file is empty. Please choose another file.';
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      return 'File size must be 8 MB or smaller.';
+    }
+    return null;
+  };
+
+  const handleSelectSubmissionFile = (file: File | null) => {
+    setSubmitError('');
+    if (!file) {
+      setSubmitFile(null);
+      return;
+    }
+    const validationErr = validateSubmissionFile(file);
+    if (validationErr) {
+      setSubmitFile(null);
+      setSubmitError(validationErr);
+      return;
+    }
+    setSubmitFile(file);
+  };
+
   const handleAssignmentSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!submitAssignment || !student || !user) return;
+    if (submitInFlightRef.current || submitBusy || !submitAssignment || !student || !user) return;
     setSubmitError('');
+    setSubmitSuccess(null);
+
+    if (student.status !== 'active') {
+      setSubmitError('Your student account is inactive. Assignment submissions are disabled.');
+      return;
+    }
     if (!submitFile) {
-      setSubmitError('Please attach your completed assignment file.');
+      setSubmitError('Please attach your completed assignment screenshot or PDF file.');
       return;
     }
-    if (submitFile.size > 5 * 1024 * 1024) {
-      setSubmitError('File size must be 5 MB or smaller.');
+    const validationErr = validateSubmissionFile(submitFile);
+    if (validationErr) {
+      setSubmitError(validationErr);
       return;
     }
+
+    const existingSub = submissionByAsg.get(submitAssignment.id);
+    if (existingSub?.status === 'graded') {
+      setSubmitError('This assignment has already been graded and locked.');
+      return;
+    }
+
+    submitInFlightRef.current = true;
     setSubmitBusy(true);
     try {
-      const uploaded = await uploadFileSecurely(submitFile, 'submission');
       const subId = `${submitAssignment.id}_${student.studentId}`;
-      const existingSub = submissionByAsg.get(submitAssignment.id);
-      if (existingSub) {
-        if (existingSub.status === 'graded') {
-          throw new Error('This assignment has already been graded.');
+      let uploaded: {
+        url: string;
+        name: string;
+        mimeType: string;
+        fileType: 'image' | 'pdf' | 'document';
+        size: number;
+      };
+      try {
+        uploaded = await uploadFileSecurely(submitFile, 'submission');
+      } catch (uploadErr) {
+        // When static hosting (e.g. Netlify) returns an HTML page instead of JSON for /api/uploads,
+        // store the validated file in Firestore submissionFiles/{subId} so submissions still work end-to-end.
+        // Real backend JSON errors (400/401/403/413/500) are NEVER swallowed and are shown directly.
+        if (uploadErr instanceof UploadUnavailableHtmlError) {
+          uploaded = await uploadSubmissionFileToFirestore({
+            submissionId: subId,
+            assignmentId: submitAssignment.id,
+            studentId: student.studentId,
+            authUid: user.uid,
+            courseId: student.courseId,
+            batchId: student.batchId,
+            file: submitFile,
+          });
+        } else {
+          throw uploadErr;
         }
+      }
+      const now = new Date();
+      const submissionDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const submissionTime = now.toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      });
+      const nextStatus = 'under_review' as const;
+
+      if (existingSub) {
         await updateDoc(doc(db, 'submissions', subId), {
           fileUrl: uploaded.url,
           fileName: uploaded.name,
+          fileType: uploaded.mimeType,
+          submissionDate,
+          submissionTime,
           notes: submitNotes.trim().slice(0, 600),
-          status: 'submitted',
+          status: nextStatus,
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -528,21 +642,41 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
           batchId: student.batchId,
           fileUrl: uploaded.url,
           fileName: uploaded.name,
+          fileType: uploaded.mimeType,
+          submissionDate,
+          submissionTime,
           notes: submitNotes.trim().slice(0, 600),
-          status: 'submitted',
+          status: nextStatus,
           maxMarks: submitAssignment.maxMarks,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
-      setSubmitAssignment(null);
+
+      setSubmitSuccess({
+        assignmentTitle: submitAssignment.title,
+        submissionDate,
+        submissionTime,
+        fileName: uploaded.name,
+        fileUrl: uploaded.url,
+        statusLabel: 'Under Review',
+      });
       setSubmitFile(null);
       setSubmitNotes('');
-      showToast('Assignment submitted successfully.');
+      showToast('Your assignment has been submitted successfully!');
       await loadAll();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Unable to upload assignment.');
+      const msg = err instanceof Error ? err.message : 'Unable to submit assignment. Please try again.';
+      // Keep raw Firestore JSON error context friendly if rules reject it
+      if (msg.trim().startsWith('{')) {
+        setSubmitError('Permission denied while saving your submission. Please verify you are enrolled in this batch and your account is active.');
+      } else if (msg.toLowerCase().includes('permission')) {
+        setSubmitError('Permission denied while saving your submission. Please ensure this assignment belongs to your active batch.');
+      } else {
+        setSubmitError(msg);
+      }
     } finally {
+      submitInFlightRef.current = false;
       setSubmitBusy(false);
     }
   };
@@ -1378,12 +1512,16 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                   ) : (
                     assignments.map((a) => {
                       const sub = submissionByAsg.get(a.id);
+                      const statusMeta = sub ? getSubmissionStatusMeta(sub.status) : null;
+                      const needsFix = sub?.status === 'needs_correction' || sub?.status === 'resubmit';
                       return (
                         <article
                           key={a.id}
                           className={`bg-white border rounded-xl p-5 sm:p-6 transition-colors ${
                             highlightedAssignmentId === a.id
                               ? 'border-[#1D4ED8] ring-2 ring-blue-200 bg-blue-50/30'
+                              : needsFix
+                              ? 'border-amber-300'
                               : 'border-slate-200'
                           }`}
                         >
@@ -1397,18 +1535,16 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                               </h3>
                             </div>
                             <span
-                              className={`text-xs font-semibold px-2.5 py-1 rounded-md self-start whitespace-nowrap shrink-0 ${
-                                sub?.status === 'graded'
-                                  ? 'bg-emerald-50 text-emerald-800'
-                                  : sub
-                                  ? 'bg-blue-50 text-blue-800'
-                                  : 'bg-orange-50 text-orange-800'
+                              className={`text-xs font-semibold px-2.5 py-1 rounded-md self-start whitespace-nowrap shrink-0 border ${
+                                statusMeta
+                                  ? `${statusMeta.bg} ${statusMeta.text} ${statusMeta.border}`
+                                  : 'bg-orange-50 text-orange-800 border-orange-200'
                               }`}
                             >
                               {sub?.status === 'graded'
                                 ? `Graded: ${sub.marks}/${a.maxMarks}`
-                                : sub
-                                ? 'Submitted'
+                                : statusMeta
+                                ? statusMeta.label
                                 : 'Pending Submission'}
                             </span>
                           </div>
@@ -1417,10 +1553,51 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                             {a.description}
                           </p>
 
+                          {sub && (
+                            <div className="mt-4 p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 flex flex-wrap items-center justify-between gap-3">
+                              <div className="space-y-0.5">
+                                <p className="font-semibold text-[#0B192C]">
+                                  Submitted File: <span className="font-mono font-normal">{sub.fileName}</span>
+                                </p>
+                                <p className="text-slate-500">
+                                  {sub.submissionDate
+                                    ? `Submitted on ${sub.submissionDate}${sub.submissionTime ? ` at ${sub.submissionTime}` : ''}`
+                                    : sub.updatedAt
+                                    ? `Submitted on ${formatTimestampDateTime(sub.updatedAt)}`
+                                    : 'Submission recorded'}
+                                </p>
+                              </div>
+                              {isValidSubmissionFileUrl(sub.fileUrl) && (
+                                <div className="flex items-center gap-2">
+                                  <SubmissionFileActionLink
+                                    fileUrl={sub.fileUrl}
+                                    fileName={sub.fileName}
+                                    mode="view"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded-md"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                    View
+                                  </SubmissionFileActionLink>
+                                  <SubmissionFileActionLink
+                                    fileUrl={sub.fileUrl}
+                                    fileName={sub.fileName}
+                                    mode="download"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    Download
+                                  </SubmissionFileActionLink>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
                           {sub?.feedback && (
-                            <div className="mt-4 p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-sm">
-                              <p className="text-xs font-semibold text-[#0B192C]">Instructor Feedback</p>
-                              <p className="mt-1 text-slate-700">{sub.feedback}</p>
+                            <div className={`mt-3 p-3.5 border rounded-lg text-sm ${needsFix ? 'bg-amber-50 border-amber-200' : 'bg-slate-50 border-slate-200'}`}>
+                              <p className={`text-xs font-semibold ${needsFix ? 'text-amber-900' : 'text-[#0B192C]'}`}>
+                                {needsFix ? 'Instructor Requested Corrections' : 'Instructor Feedback'}
+                              </p>
+                              <p className={`mt-1 ${needsFix ? 'text-amber-900' : 'text-slate-700'}`}>{sub.feedback}</p>
                             </div>
                           )}
 
@@ -1434,18 +1611,7 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0B192C] border border-slate-300 hover:bg-slate-50 rounded-lg"
                                 >
                                   <Download className="w-3.5 h-3.5" />
-                                  Download File
-                                </a>
-                              )}
-                              {sub && isValidHttpOrUploadUrl(sub.fileUrl) && (
-                                <a
-                                  href={sub.fileUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8] hover:underline"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                  Your Upload: {sub.fileName}
+                                  Download Task File
                                 </a>
                               )}
                             </div>
@@ -1458,11 +1624,12 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                                   setSubmitNotes(sub?.notes || '');
                                   setSubmitFile(null);
                                   setSubmitError('');
+                                  setSubmitSuccess(null);
                                 }}
                                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
                               >
                                 <Upload className="w-3.5 h-3.5" />
-                                {sub ? 'Replace Submission' : 'Upload Assignment'}
+                                {needsFix ? 'Resubmit Assignment' : sub ? 'Replace Submission' : 'Upload Assignment'}
                               </button>
                             )}
                           </div>
@@ -1946,57 +2113,167 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
       {/* ASSIGNMENT SUBMISSION MODAL */}
       <Modal
         open={Boolean(submitAssignment)}
-        onClose={() => setSubmitAssignment(null)}
-        title="Upload Completed Assignment"
+        onClose={() => {
+          if (submitBusy) return;
+          setSubmitAssignment(null);
+          setSubmitSuccess(null);
+          setSubmitFile(null);
+          setSubmitError('');
+        }}
+        title={submitSuccess ? 'Submission Confirmed' : 'Upload Completed Assignment'}
         subtitle={submitAssignment?.title}
         size="md"
       >
-        <form onSubmit={handleAssignmentSubmit} className="space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
-              Assignment File (PDF, JPG, PNG, DOC, DOCX · max 5 MB)
-            </label>
-            <input
-              type="file"
-              accept=".pdf,.jpg,.jpeg,.png,.doc,.docx"
-              onChange={(e) => setSubmitFile(e.target.files?.[0] || null)}
-              className="w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-[#1D4ED8] hover:file:bg-blue-100"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
-              Notes (optional)
-            </label>
-            <textarea
-              rows={3}
-              value={submitNotes}
-              onChange={(e) => setSubmitNotes(e.target.value)}
-              placeholder="Add comments or notes for your instructor"
-              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-            />
-          </div>
-          {submitError && (
-            <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
-              {submitError}
+        {submitSuccess ? (
+          <div className="space-y-4">
+            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-3 text-emerald-900">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-sm">Your assignment has been submitted successfully!</p>
+                <p className="text-xs text-emerald-800 mt-0.5">
+                  Your instructor can now view and review your uploaded file in the Admin Panel.
+                </p>
+              </div>
             </div>
-          )}
-          <div className="flex justify-end gap-3 pt-2">
-            <button
-              type="button"
-              onClick={() => setSubmitAssignment(null)}
-              className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={submitBusy}
-              className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
-            >
-              {submitBusy ? 'Uploading...' : 'Submit Assignment'}
-            </button>
+            <dl className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-500">Assignment</dt>
+                <dd className="font-semibold text-[#0B192C] text-right">{submitSuccess.assignmentTitle}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-500">Submission Date</dt>
+                <dd className="font-mono text-[#0B192C]">
+                  {submitSuccess.submissionDate} · {submitSuccess.submissionTime}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-500">Uploaded File</dt>
+                <dd className="font-mono text-xs text-[#1D4ED8] truncate max-w-[220px]">
+                  <SubmissionFileActionLink
+                    fileUrl={submitSuccess.fileUrl}
+                    fileName={submitSuccess.fileName}
+                    mode="view"
+                    className="hover:underline"
+                  >
+                    {submitSuccess.fileName}
+                  </SubmissionFileActionLink>
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-500">Status</dt>
+                <dd>
+                  <span className="text-xs font-semibold px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                    {submitSuccess.statusLabel}
+                  </span>
+                </dd>
+              </div>
+            </dl>
+            <div className="flex justify-end gap-2 pt-1">
+              <SubmissionFileActionLink
+                fileUrl={submitSuccess.fileUrl}
+                fileName={submitSuccess.fileName}
+                mode="view"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-[#1D4ED8] border border-blue-200 bg-blue-50 hover:bg-blue-100 rounded-lg"
+              >
+                <ExternalLink className="w-4 h-4" />
+                View File
+              </SubmissionFileActionLink>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubmitAssignment(null);
+                  setSubmitSuccess(null);
+                }}
+                className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+              >
+                Done
+              </button>
+            </div>
           </div>
-        </form>
+        ) : (
+          <form onSubmit={handleAssignmentSubmit} className="space-y-4">
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                Assignment Screenshot or File (JPG, JPEG, PNG, PDF · max 8 MB)
+              </label>
+              <input
+                type="file"
+                accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
+                disabled={submitBusy}
+                onChange={(e) => handleSelectSubmissionFile(e.target.files?.[0] || null)}
+                className="w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-[#1D4ED8] hover:file:bg-blue-100"
+              />
+            </div>
+
+            {submitFile && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-3">
+                {submitPreviewUrl && isImageFile(undefined, submitFile.type, submitFile.name) ? (
+                  <img
+                    src={submitPreviewUrl}
+                    alt="Selected screenshot preview"
+                    className="w-14 h-14 object-cover rounded border border-slate-200 shrink-0"
+                  />
+                ) : (
+                  <div className="w-12 h-12 rounded bg-blue-50 text-[#1D4ED8] flex items-center justify-center shrink-0">
+                    <FileText className="w-5 h-5" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 text-xs">
+                  <p className="font-semibold text-[#0B192C] truncate">{submitFile.name}</p>
+                  <p className="text-slate-500 mt-0.5">
+                    {isPdfFile(undefined, submitFile.type, submitFile.name) ? 'PDF Document' : 'Image Screenshot'} · {formatFileSize(submitFile.size)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={submitBusy}
+                  onClick={() => setSubmitFile(null)}
+                  className="p-1 text-slate-400 hover:text-red-600"
+                  aria-label="Remove selected file"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                Description / Notes (optional)
+              </label>
+              <textarea
+                rows={3}
+                maxLength={600}
+                disabled={submitBusy}
+                value={submitNotes}
+                onChange={(e) => setSubmitNotes(e.target.value)}
+                placeholder="Add comments or description of your completed assignment..."
+                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+              />
+            </div>
+            {submitError && (
+              <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
+                {submitError}
+              </div>
+            )}
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={submitBusy}
+                onClick={() => setSubmitAssignment(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitBusy || !submitFile}
+                className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+              >
+                {submitBusy ? 'Uploading & Saving...' : 'Submit Assignment'}
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       {/* SCREENSHOT PREVIEW */}

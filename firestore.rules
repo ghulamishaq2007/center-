@@ -307,9 +307,16 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
+    function isSafeSubmissionFileUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-submission://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
     function isValidSubmission(d) {
       return d.keys().hasAll(['assignmentId', 'assignmentTitle', 'studentId', 'authUid', 'studentName', 'fileUrl', 'fileName', 'status', 'maxMarks', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['assignmentId', 'assignmentTitle', 'studentId', 'authUid', 'studentName', 'courseId', 'batchId', 'fileUrl', 'fileName', 'notes', 'status', 'marks', 'maxMarks', 'feedback', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['assignmentId', 'assignmentTitle', 'studentId', 'authUid', 'studentName', 'courseId', 'batchId', 'fileUrl', 'fileName', 'fileType', 'submissionDate', 'submissionTime', 'notes', 'status', 'marks', 'maxMarks', 'feedback', 'createdAt', 'updatedAt'])
         && isValidId(d.assignmentId)
         && isStr(d.assignmentTitle, 2, 160)
         && isValidId(d.studentId) && d.studentId.size() <= 32
@@ -317,13 +324,36 @@ service cloud.firestore {
         && isStr(d.studentName, 2, 120)
         && isOptStr(d, 'courseId', 128)
         && isOptStr(d, 'batchId', 128)
-        && isSafeUrl(d.fileUrl, 300) && d.fileUrl != ''
+        && isSafeSubmissionFileUrl(d.fileUrl, 300) && d.fileUrl != ''
         && isStr(d.fileName, 1, 180)
+        && isOptStr(d, 'fileType', 100)
+        && isOptStr(d, 'submissionDate', 20)
+        && isOptStr(d, 'submissionTime', 20)
         && isOptStr(d, 'notes', 600)
-        && d.status in ['submitted', 'graded', 'resubmit']
+        && d.status in ['submitted', 'under_review', 'graded', 'resubmit', 'needs_correction']
         && isOptNum(d, 'marks', 0, 1000)
         && isNum(d.maxMarks, 1, 1000)
         && isOptStr(d, 'feedback', 600)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSubmissionFile(d) {
+      return d.keys().hasAll(['assignmentId', 'studentId', 'authUid', 'courseId', 'batchId', 'fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['assignmentId', 'studentId', 'authUid', 'courseId', 'batchId', 'fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && isValidId(d.assignmentId)
+        && isValidId(d.studentId) && d.studentId.size() <= 32
+        && isStr(d.authUid, 1, 128)
+        && isStr(d.courseId, 1, 128)
+        && isStr(d.batchId, 1, 128)
+        && isStr(d.fileName, 1, 180)
+        && d.mimeType in ['image/jpeg', 'image/png', 'application/pdf']
+        && d.fileType in ['image', 'pdf']
+        && isNum(d.size, 1, 8388608)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && d.dataUrl.matches('^data:(image/jpeg|image/png|application/pdf);base64,.*')
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -684,11 +714,22 @@ service cloud.firestore {
       allow create: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming())
         && incoming().authUid == request.auth.uid
         && isActiveStudentById(incoming().studentId)
-        && incoming().status == 'submitted'
+        && submissionId == incoming().assignmentId + '_' + incoming().studentId
+        && incoming().status in ['submitted', 'under_review']
         && !('marks' in incoming())
         && !('feedback' in incoming())
         && exists(/databases/$(database)/documents/assignments/$(incoming().assignmentId))
         && (!('status' in get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data) || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.status == 'active')
+        && (
+          get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.batchId == 'ALL'
+          || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.batchId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.batchId
+        )
+        && (
+          get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.courseId == 'ALL'
+          || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.courseId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.courseId
+        )
+        && (!('batchId' in incoming()) || incoming().batchId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.batchId)
+        && (!('courseId' in incoming()) || incoming().courseId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.courseId)
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isValidId(submissionId) && isValidSubmission(incoming())
         && incoming().assignmentId == existing().assignmentId
@@ -702,10 +743,47 @@ service cloud.firestore {
             && existing().authUid == request.auth.uid
             && isActiveStudentById(existing().studentId)
             && existing().status != 'graded'
-            && incoming().status == 'submitted'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['fileUrl', 'fileName', 'notes', 'status', 'updatedAt'])
+            && incoming().status in ['submitted', 'under_review']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fileUrl', 'fileName', 'fileType', 'submissionDate', 'submissionTime', 'notes', 'status', 'updatedAt'])
           )
         );
+      allow delete: if isValidId(submissionId) && isOwner();
+    }
+
+    // 9b. Fallback assignment submission files (used when static hosting like Netlify has no /api/uploads server)
+    match /submissionFiles/{submissionId} {
+      allow get: if isValidId(submissionId) && (hasPerm('manageAssignments') || (isSignedIn() && existing().authUid == request.auth.uid));
+      allow list: if false;
+      allow create: if isValidId(submissionId) && isSignedIn() && isValidSubmissionFile(incoming())
+        && incoming().authUid == request.auth.uid
+        && isActiveStudentById(incoming().studentId)
+        && submissionId == incoming().assignmentId + '_' + incoming().studentId
+        && exists(/databases/$(database)/documents/assignments/$(incoming().assignmentId))
+        && (!('status' in get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data) || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.status == 'active')
+        && (
+          get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.batchId == 'ALL'
+          || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.batchId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.batchId
+        )
+        && (
+          get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.courseId == 'ALL'
+          || get(/databases/$(database)/documents/assignments/$(incoming().assignmentId)).data.courseId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.courseId
+        )
+        && incoming().batchId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.batchId
+        && incoming().courseId == get(/databases/$(database)/documents/students/$(incoming().studentId)).data.courseId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(submissionId) && isSignedIn() && isValidSubmissionFile(incoming())
+        && existing().authUid == request.auth.uid
+        && isActiveStudentById(existing().studentId)
+        && (!exists(/databases/$(database)/documents/submissions/$(submissionId)) || get(/databases/$(database)/documents/submissions/$(submissionId)).data.status != 'graded')
+        && incoming().assignmentId == existing().assignmentId
+        && incoming().studentId == existing().studentId
+        && incoming().authUid == existing().authUid
+        && incoming().courseId == existing().courseId
+        && incoming().batchId == existing().batchId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'updatedAt']);
       allow delete: if isValidId(submissionId) && isOwner();
     }
 

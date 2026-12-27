@@ -7,8 +7,11 @@ import {
   CheckCircle2,
   ClipboardList,
   CreditCard,
+  Download,
+  ExternalLink,
   Eye,
   FileBarChart2,
+  FileText,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -51,6 +54,11 @@ import {
 } from 'recharts';
 import { BrandMark } from '../components/BrandMark';
 import { Modal } from '../components/Modal';
+import {
+  SubmissionFileActionLink,
+  SubmissionFileThumb,
+  SubmissionFileViewer,
+} from '../components/SubmissionFileLink';
 import {
   AdminNotificationsSection,
   FeesManagementSection,
@@ -111,7 +119,11 @@ import {
   formatPKR,
   generateDocId,
   generateStudentId,
+  getSubmissionStatusMeta,
+  isImageFile,
+  isPdfFile,
   isValidHttpOrUploadUrl,
+  isValidSubmissionFileUrl,
 } from '../lib/utils';
 
 type AdminSection =
@@ -263,9 +275,13 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   });
   const [asgFile, setAsgFile] = useState<File | null>(null);
   const [asgBusy, setAsgBusy] = useState(false);
+  const [subAsgFilter, setSubAsgFilter] = useState('ALL');
+  const [previewSub, setPreviewSub] = useState<Submission | null>(null);
   const [gradeTarget, setGradeTarget] = useState<Submission | null>(null);
   const [gradeMarks, setGradeMarks] = useState('');
   const [gradeFeedback, setGradeFeedback] = useState('');
+  const [gradeStatus, setGradeStatus] = useState<'graded' | 'under_review' | 'needs_correction'>('graded');
+  const [reviewBusy, setReviewBusy] = useState(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -1469,37 +1485,73 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   };
 
-  const handleGradeSubmission = async (e: FormEvent) => {
+  const handleReviewSubmission = async (
+    e: FormEvent,
+    overrideStatus?: 'graded' | 'under_review' | 'needs_correction'
+  ) => {
     e.preventDefault();
-    if (!gradeTarget || !user) return;
-    const marks = Math.max(0, Math.min(gradeTarget.maxMarks, Number(gradeMarks) || 0));
-    await updateDoc(doc(db, 'submissions', gradeTarget.id), {
-      marks,
-      feedback: gradeFeedback.trim().slice(0, 600),
-      status: 'graded',
-      updatedAt: serverTimestamp(),
-    });
-    await setDoc(doc(db, 'notifications', generateDocId('ntf')), {
-      studentId: gradeTarget.studentId,
-      authUid: gradeTarget.authUid,
-      title: 'Assignment Graded',
-      message: `Your submission for "${gradeTarget.assignmentTitle}" scored ${marks}/${gradeTarget.maxMarks}.`,
-      type: 'assignment',
-      read: false,
-      relatedId: gradeTarget.assignmentId,
-      relatedType: 'assignment',
-      createdBy: user.uid,
-      createdAt: serverTimestamp(),
-    });
-    await logStaffActivity(auditActor, {
-      action: 'submission_graded',
-      targetType: 'submissions',
-      targetId: gradeTarget.id,
-      details: `Graded ${gradeTarget.studentName} on "${gradeTarget.assignmentTitle}": ${marks}/${gradeTarget.maxMarks}.`,
-    });
-    setGradeTarget(null);
-    showToast('Submission graded and student notified.');
-    await loadAll();
+    if (!gradeTarget || !user || reviewBusy) return;
+    const nextStatus = overrideStatus || gradeStatus;
+    const cleanFeedback = gradeFeedback.trim().slice(0, 600);
+    setReviewBusy(true);
+    try {
+      const updatePayload: Record<string, unknown> = {
+        feedback: cleanFeedback,
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      };
+      let notifTitle = 'Submission Updated';
+      let notifMessage = `Your submission for "${gradeTarget.assignmentTitle}" is now under review.`;
+      let auditAction = 'submission_reviewed';
+      let auditDetails = `Reviewed ${gradeTarget.studentName} on "${gradeTarget.assignmentTitle}" (status: ${nextStatus}).`;
+
+      if (nextStatus === 'graded') {
+        const marks = Math.max(0, Math.min(gradeTarget.maxMarks, Number(gradeMarks) || 0));
+        updatePayload.marks = marks;
+        notifTitle = 'Assignment Approved & Graded';
+        notifMessage = `Your submission for "${gradeTarget.assignmentTitle}" scored ${marks}/${gradeTarget.maxMarks}.${cleanFeedback ? ` Feedback: ${cleanFeedback}` : ''}`.slice(0, 600);
+        auditAction = 'submission_graded';
+        auditDetails = `Approved & graded ${gradeTarget.studentName} on "${gradeTarget.assignmentTitle}": ${marks}/${gradeTarget.maxMarks}.`;
+      } else if (nextStatus === 'needs_correction') {
+        notifTitle = 'Assignment Correction Requested';
+        notifMessage = `Your instructor requested corrections for "${gradeTarget.assignmentTitle}".${cleanFeedback ? ` Note: ${cleanFeedback}` : ' Please update and resubmit.'}`.slice(0, 600);
+        auditAction = 'submission_correction_requested';
+        auditDetails = `Requested corrections from ${gradeTarget.studentName} on "${gradeTarget.assignmentTitle}".`;
+      }
+
+      await updateDoc(doc(db, 'submissions', gradeTarget.id), updatePayload);
+      await setDoc(doc(db, 'notifications', generateDocId('ntf')), {
+        studentId: gradeTarget.studentId,
+        authUid: gradeTarget.authUid,
+        title: notifTitle,
+        message: notifMessage,
+        type: 'assignment',
+        read: false,
+        relatedId: gradeTarget.assignmentId,
+        relatedType: 'assignment',
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: auditAction,
+        targetType: 'submissions',
+        targetId: gradeTarget.id,
+        details: auditDetails,
+      });
+      setGradeTarget(null);
+      showToast(
+        nextStatus === 'graded'
+          ? 'Submission approved, graded, and student notified.'
+          : nextStatus === 'needs_correction'
+          ? 'Correction requested and student notified.'
+          : 'Submission marked Under Review.'
+      );
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update submission.');
+    } finally {
+      setReviewBusy(false);
+    }
   };
 
   const handleSeedCourses = async () => {
@@ -2683,63 +2735,156 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   )}
 
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                    <div className="px-5 py-4 border-b border-slate-200">
-                      <h3 className="font-display text-base font-bold text-[#0B192C]">Student Submissions</h3>
+                    <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <h3 className="font-display text-base font-bold text-[#0B192C]">
+                        Student Submissions ({submissions.filter((s) => subAsgFilter === 'ALL' || s.assignmentId === subAsgFilter).length})
+                      </h3>
+                      <select
+                        value={subAsgFilter}
+                        onChange={(e) => setSubAsgFilter(e.target.value)}
+                        className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg max-w-xs"
+                      >
+                        <option value="ALL">All Assignments ({submissions.length})</option>
+                        {assignments.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.title} ({submissions.filter((s) => s.assignmentId === a.id).length})
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                    {submissions.length === 0 ? (
-                      <p className="p-6 text-sm text-slate-500">No submissions received yet.</p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-sm">
-                          <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
-                            <tr>
-                              <th className="px-4 py-3 font-medium">Student</th>
-                              <th className="px-4 py-3 font-medium">Assignment</th>
-                              <th className="px-4 py-3 font-medium">File</th>
-                              <th className="px-4 py-3 font-medium">Marks</th>
-                              <th className="px-4 py-3 font-medium text-right">Action</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {submissions.map((sub) => (
-                              <tr key={sub.id}>
-                                <td className="px-4 py-3">
-                                  <p className="font-semibold text-[#0B192C]">{sub.studentName}</p>
-                                  <p className="text-xs font-mono text-slate-500">{sub.studentId}</p>
-                                </td>
-                                <td className="px-4 py-3 text-slate-800">{sub.assignmentTitle}</td>
-                                <td className="px-4 py-3">
-                                  <a
-                                    href={sub.fileUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="text-xs font-medium text-[#1D4ED8] hover:underline"
-                                  >
-                                    {sub.fileName}
-                                  </a>
-                                </td>
-                                <td className="px-4 py-3 font-mono">
-                                  {sub.status === 'graded' ? `${sub.marks}/${sub.maxMarks}` : 'Pending'}
-                                </td>
-                                <td className="px-4 py-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setGradeTarget(sub);
-                                      setGradeMarks(sub.marks !== undefined ? String(sub.marks) : '');
-                                      setGradeFeedback(sub.feedback || '');
-                                    }}
-                                    className="text-xs font-semibold text-[#1D4ED8] hover:underline"
-                                  >
-                                    {sub.status === 'graded' ? 'Update Grade' : 'Grade'}
-                                  </button>
-                                </td>
+                    {(() => {
+                      const visibleSubs = submissions.filter(
+                        (s) => subAsgFilter === 'ALL' || s.assignmentId === subAsgFilter
+                      );
+                      if (visibleSubs.length === 0) {
+                        return (
+                          <p className="p-6 text-sm text-slate-500">
+                            No submissions received for this view yet.
+                          </p>
+                        );
+                      }
+                      return (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-sm">
+                            <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
+                              <tr>
+                                <th className="px-4 py-3 font-medium">Student</th>
+                                <th className="px-4 py-3 font-medium">Assignment</th>
+                                <th className="px-4 py-3 font-medium">Screenshot / File</th>
+                                <th className="px-4 py-3 font-medium">Submitted</th>
+                                <th className="px-4 py-3 font-medium">Status / Marks</th>
+                                <th className="px-4 py-3 font-medium text-right">Actions</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {visibleSubs.map((sub) => {
+                                const isImg = isImageFile(sub.fileUrl, sub.fileType, sub.fileName);
+                                const statusMeta = getSubmissionStatusMeta(sub.status);
+                                return (
+                                  <tr key={sub.id}>
+                                    <td className="px-4 py-3">
+                                      <p className="font-semibold text-[#0B192C]">{sub.studentName}</p>
+                                      <p className="text-xs font-mono text-slate-500">{sub.studentId}</p>
+                                    </td>
+                                    <td className="px-4 py-3">
+                                      <p className="text-slate-800 font-medium">{sub.assignmentTitle}</p>
+                                      {sub.notes && (
+                                        <p className="text-xs text-slate-500 line-clamp-1 max-w-[200px]">{sub.notes}</p>
+                                      )}
+                                    </td>
+                                    <td className="px-4 py-3">
+                                      <div className="flex items-center gap-2.5">
+                                        {isImg && isValidSubmissionFileUrl(sub.fileUrl) ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewSub(sub)}
+                                            className="w-10 h-10 rounded border border-slate-200 overflow-hidden bg-slate-100 shrink-0 hover:ring-2 hover:ring-blue-300"
+                                            title="Click to preview screenshot"
+                                          >
+                                            <SubmissionFileThumb
+                                              fileUrl={sub.fileUrl}
+                                              alt={sub.fileName}
+                                              className="w-full h-full object-cover"
+                                            />
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewSub(sub)}
+                                            className="w-10 h-10 rounded border border-slate-200 bg-blue-50 text-[#1D4ED8] flex items-center justify-center shrink-0 hover:bg-blue-100"
+                                            title="Preview file"
+                                          >
+                                            <FileText className="w-4 h-4" />
+                                          </button>
+                                        )}
+                                        <div className="min-w-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewSub(sub)}
+                                            className="text-xs font-medium text-[#1D4ED8] hover:underline truncate max-w-[140px] block"
+                                          >
+                                            {sub.fileName}
+                                          </button>
+                                          <span className="text-[11px] text-slate-400">
+                                            {isImg ? 'Image' : isPdfFile(sub.fileUrl, sub.fileType, sub.fileName) ? 'PDF' : 'File'}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    </td>
+                                    <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                                      <div>{sub.submissionDate || '—'}</div>
+                                      <div className="text-slate-400">{sub.submissionTime || ''}</div>
+                                    </td>
+                                    <td className="px-4 py-3 whitespace-nowrap">
+                                      <span className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded border ${statusMeta.bg} ${statusMeta.text} ${statusMeta.border}`}>
+                                        {sub.status === 'graded'
+                                          ? `${sub.marks}/${sub.maxMarks} · Approved`
+                                          : statusMeta.label}
+                                      </span>
+                                    </td>
+                                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                                      <div className="inline-flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => setPreviewSub(sub)}
+                                          title="View screenshot / file"
+                                          className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-blue-50 rounded-lg"
+                                        >
+                                          <Eye className="w-3.5 h-3.5" />
+                                        </button>
+                                        {isValidSubmissionFileUrl(sub.fileUrl) && (
+                                          <SubmissionFileActionLink
+                                            fileUrl={sub.fileUrl}
+                                            fileName={sub.fileName}
+                                            mode="download"
+                                            title="Download file"
+                                            className="p-1.5 text-slate-600 hover:text-[#0B192C] border border-slate-200 hover:bg-slate-50 rounded-lg"
+                                          >
+                                            <Download className="w-3.5 h-3.5" />
+                                          </SubmissionFileActionLink>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setGradeTarget(sub);
+                                            setGradeMarks(sub.marks !== undefined ? String(sub.marks) : '');
+                                            setGradeFeedback(sub.feedback || '');
+                                            setGradeStatus(sub.status === 'needs_correction' || sub.status === 'resubmit' ? 'needs_correction' : 'graded');
+                                          }}
+                                          className="px-2.5 py-1 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+                                        >
+                                          {sub.status === 'graded' ? 'Update' : 'Review'}
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -3664,22 +3809,221 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         );
       })()}
 
-      {/* Grade Submission Modal */}
-      <Modal open={Boolean(gradeTarget)} onClose={() => setGradeTarget(null)} title="Grade Submission" subtitle={gradeTarget ? `${gradeTarget.studentName} · ${gradeTarget.assignmentTitle}` : ''} size="sm">
-        <form onSubmit={handleGradeSubmission} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Marks (out of {gradeTarget?.maxMarks})</label>
-            <input type="number" min={0} max={gradeTarget?.maxMarks || 100} required value={gradeMarks} onChange={(e) => setGradeMarks(e.target.value)} className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg" />
+      {/* Preview Submission Screenshot / File Modal */}
+      <Modal
+        open={Boolean(previewSub)}
+        onClose={() => setPreviewSub(null)}
+        title="Submitted Assignment Preview"
+        subtitle={previewSub ? `${previewSub.studentName} (${previewSub.studentId}) · ${previewSub.assignmentTitle}` : ''}
+        size="lg"
+      >
+        {previewSub && (
+          <div className="space-y-4">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span>
+                File: <strong className="font-mono text-[#0B192C]">{previewSub.fileName}</strong>
+                {previewSub.submissionDate ? ` · Submitted ${previewSub.submissionDate}` : ''}
+                {previewSub.submissionTime ? ` at ${previewSub.submissionTime}` : ''}
+              </span>
+              <span className={`font-semibold px-2 py-0.5 rounded border ${getSubmissionStatusMeta(previewSub.status).bg} ${getSubmissionStatusMeta(previewSub.status).text} ${getSubmissionStatusMeta(previewSub.status).border}`}>
+                {getSubmissionStatusMeta(previewSub.status).label}
+              </span>
+            </div>
+
+            {previewSub.notes && (
+              <div className="p-3 bg-blue-50/60 border border-blue-100 rounded-lg text-sm text-slate-700">
+                <strong className="text-xs text-[#0B192C] block mb-0.5">Student Notes:</strong>
+                {previewSub.notes}
+              </div>
+            )}
+
+            <SubmissionFileViewer
+              fileUrl={previewSub.fileUrl}
+              fileName={previewSub.fileName}
+              isImage={isImageFile(previewSub.fileUrl, previewSub.fileType, previewSub.fileName)}
+              isPdf={isPdfFile(previewSub.fileUrl, previewSub.fileType, previewSub.fileName)}
+              alt={`Submission by ${previewSub.studentName}`}
+            />
+
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              {isValidSubmissionFileUrl(previewSub.fileUrl) && (
+                <>
+                  <SubmissionFileActionLink
+                    fileUrl={previewSub.fileUrl}
+                    fileName={previewSub.fileName}
+                    mode="view"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    Open in New Tab
+                  </SubmissionFileActionLink>
+                  <SubmissionFileActionLink
+                    fileUrl={previewSub.fileUrl}
+                    fileName={previewSub.fileName}
+                    mode="download"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download File
+                  </SubmissionFileActionLink>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const s = previewSub;
+                  setPreviewSub(null);
+                  setGradeTarget(s);
+                  setGradeMarks(s.marks !== undefined ? String(s.marks) : '');
+                  setGradeFeedback(s.feedback || '');
+                  setGradeStatus(s.status === 'needs_correction' || s.status === 'resubmit' ? 'needs_correction' : 'graded');
+                }}
+                className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+              >
+                Review &amp; Grade
+              </button>
+            </div>
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Feedback</label>
-            <textarea rows={3} value={gradeFeedback} onChange={(e) => setGradeFeedback(e.target.value)} placeholder="Instructor remarks..." className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
-          </div>
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setGradeTarget(null)} className="px-4 py-2 text-sm border border-slate-200 rounded-lg">Cancel</button>
-            <button type="submit" className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] rounded-lg">Save Grade</button>
-          </div>
-        </form>
+        )}
+      </Modal>
+
+      {/* Review / Grade / Request Corrections Modal */}
+      <Modal
+        open={Boolean(gradeTarget)}
+        onClose={() => !reviewBusy && setGradeTarget(null)}
+        title="Review Assignment Submission"
+        subtitle={gradeTarget ? `${gradeTarget.studentName} (${gradeTarget.studentId}) · ${gradeTarget.assignmentTitle}` : ''}
+        size="lg"
+      >
+        {gradeTarget && (
+          <form onSubmit={(e) => void handleReviewSubmission(e)} className="space-y-4">
+            {isValidSubmissionFileUrl(gradeTarget.fileUrl) && (
+              <div className="space-y-2">
+                <SubmissionFileViewer
+                  fileUrl={gradeTarget.fileUrl}
+                  fileName={gradeTarget.fileName}
+                  isImage={isImageFile(gradeTarget.fileUrl, gradeTarget.fileType, gradeTarget.fileName)}
+                  isPdf={isPdfFile(gradeTarget.fileUrl, gradeTarget.fileType, gradeTarget.fileName)}
+                  alt={gradeTarget.fileName}
+                  imageClassName="max-h-64 rounded-lg object-contain"
+                  iframeClassName="w-full h-56 border border-slate-200 rounded-xl bg-white"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                  <span>
+                    <strong className="font-mono text-[#0B192C]">{gradeTarget.fileName}</strong>
+                    {gradeTarget.submissionDate ? ` · ${gradeTarget.submissionDate}` : ''}
+                    {gradeTarget.submissionTime ? ` at ${gradeTarget.submissionTime}` : ''}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <SubmissionFileActionLink
+                      fileUrl={gradeTarget.fileUrl}
+                      fileName={gradeTarget.fileName}
+                      mode="view"
+                      className="inline-flex items-center gap-1 text-[#1D4ED8] hover:underline font-medium"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Full View
+                    </SubmissionFileActionLink>
+                    <SubmissionFileActionLink
+                      fileUrl={gradeTarget.fileUrl}
+                      fileName={gradeTarget.fileName}
+                      mode="download"
+                      className="inline-flex items-center gap-1 text-slate-700 hover:underline font-medium"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download
+                    </SubmissionFileActionLink>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {gradeTarget.notes && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700">
+                <strong className="text-[#0B192C]">Student Description:</strong> {gradeTarget.notes}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Review Decision</label>
+                <select
+                  value={gradeStatus}
+                  onChange={(e) => setGradeStatus(e.target.value as 'graded' | 'under_review' | 'needs_correction')}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="graded">Approve &amp; Grade</option>
+                  <option value="under_review">Mark Under Review</option>
+                  <option value="needs_correction">Request Corrections</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Marks (out of {gradeTarget.maxMarks}){gradeStatus !== 'graded' ? ' — optional' : ''}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={gradeTarget.maxMarks}
+                  required={gradeStatus === 'graded'}
+                  value={gradeMarks}
+                  onChange={(e) => setGradeMarks(e.target.value)}
+                  placeholder={`0 - ${gradeTarget.maxMarks}`}
+                  className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Feedback / Remarks{gradeStatus === 'needs_correction' ? ' (explain what to fix)' : ''}
+              </label>
+              <textarea
+                rows={3}
+                maxLength={600}
+                required={gradeStatus === 'needs_correction'}
+                value={gradeFeedback}
+                onChange={(e) => setGradeFeedback(e.target.value)}
+                placeholder={
+                  gradeStatus === 'needs_correction'
+                    ? 'Explain what corrections the student should make...'
+                    : 'Instructor remarks...'
+                }
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={reviewBusy}
+                onClick={() => setGradeTarget(null)}
+                className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reviewBusy}
+                className={`px-5 py-2 text-sm font-semibold text-white rounded-lg disabled:opacity-60 ${
+                  gradeStatus === 'needs_correction'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : gradeStatus === 'graded'
+                    ? 'bg-emerald-700 hover:bg-emerald-800'
+                    : 'bg-[#1D4ED8] hover:bg-[#1E40AF]'
+                }`}
+              >
+                {reviewBusy
+                  ? 'Saving...'
+                  : gradeStatus === 'needs_correction'
+                  ? 'Send Correction Request'
+                  : gradeStatus === 'graded'
+                  ? 'Approve & Save Grade'
+                  : 'Save Under Review'}
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );
