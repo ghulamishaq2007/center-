@@ -42,10 +42,17 @@ async function prepareImageDataUrl(file: File): Promise<{ dataUrl: string; mimeT
   // Use original file untouched when already small enough
   if (file.size <= 550_000) {
     const raw = await readFileAsDataUrl(file);
-    if (raw.length <= MAX_DATA_URL_LENGTH) {
+    const normalized = raw.startsWith('data:image/jpg;base64,')
+      ? `data:image/jpeg;base64,${raw.slice('data:image/jpg;base64,'.length)}`
+      : raw;
+    if (
+      normalized.length <= MAX_DATA_URL_LENGTH &&
+      (normalized.startsWith('data:image/png;base64,') ||
+        normalized.startsWith('data:image/jpeg;base64,'))
+    ) {
       return {
-        dataUrl: raw,
-        mimeType: raw.startsWith('data:image/png;base64,') ? 'image/png' : 'image/jpeg',
+        dataUrl: normalized,
+        mimeType: normalized.startsWith('data:image/png;base64,') ? 'image/png' : 'image/jpeg',
       };
     }
   }
@@ -90,6 +97,7 @@ export async function uploadSubmissionFileToFirestore(params: {
   courseId: string;
   batchId: string;
   file: File;
+  existingFileExists?: boolean;
 }): Promise<{
   url: string;
   name: string;
@@ -97,7 +105,16 @@ export async function uploadSubmissionFileToFirestore(params: {
   fileType: 'image' | 'pdf';
   size: number;
 }> {
-  const { submissionId, assignmentId, studentId, authUid, courseId, batchId, file } = params;
+  const {
+    submissionId,
+    assignmentId,
+    studentId,
+    authUid,
+    courseId,
+    batchId,
+    file,
+    existingFileExists = false,
+  } = params;
   const ext = file.name.toLowerCase().split('.').pop() || '';
   const typeLower = (file.type || '').toLowerCase();
   const isPdf = ext === 'pdf' || typeLower === 'application/pdf';
@@ -140,32 +157,43 @@ export async function uploadSubmissionFileToFirestore(params: {
 
   const cleanName = file.name.replace(/[^a-zA-Z0-9._\- ]/g, '_').slice(0, 140) || 'submission';
   const fileDocRef = doc(db, 'submissionFiles', submissionId);
-  const existing = await getDoc(fileDocRef);
+  const createPayload = {
+    assignmentId,
+    studentId,
+    authUid,
+    courseId,
+    batchId,
+    fileName: cleanName,
+    mimeType,
+    fileType,
+    size: file.size,
+    dataUrl,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
 
-  if (existing.exists()) {
-    await updateDoc(fileDocRef, {
-      fileName: cleanName,
-      mimeType,
-      fileType,
-      size: file.size,
-      dataUrl,
-      updatedAt: serverTimestamp(),
-    });
+  // Never call getDoc() before creating — reading a non-existent doc with owner-only
+  // Firestore rules fails with permission-denied.
+  if (existingFileExists) {
+    try {
+      await updateDoc(fileDocRef, {
+        fileName: cleanName,
+        mimeType,
+        fileType,
+        size: file.size,
+        dataUrl,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'not-found') {
+        await setDoc(fileDocRef, createPayload);
+      } else {
+        throw err;
+      }
+    }
   } else {
-    await setDoc(fileDocRef, {
-      assignmentId,
-      studentId,
-      authUid,
-      courseId,
-      batchId,
-      fileName: cleanName,
-      mimeType,
-      fileType,
-      size: file.size,
-      dataUrl,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(fileDocRef, createPayload);
   }
 
   // Refresh cached blob URL so preview/download works instantly right after upload

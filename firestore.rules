@@ -353,7 +353,11 @@ service cloud.firestore {
         && d.dataUrl is string
         && d.dataUrl.size() >= 32
         && d.dataUrl.size() <= 900000
-        && d.dataUrl.matches('^data:(image/jpeg|image/png|application/pdf);base64,.*')
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,' ||
+          d.dataUrl[0:28] == 'data:application/pdf;base64,'
+        )
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -709,7 +713,7 @@ service cloud.firestore {
 
     // 9. Assignment submissions
     match /submissions/{submissionId} {
-      allow get: if isValidId(submissionId) && (hasPerm('manageAssignments') || (isSignedIn() && existing().authUid == request.auth.uid));
+      allow get: if isValidId(submissionId) && (hasPerm('manageAssignments') || (isSignedIn() && resource != null && existing().authUid == request.auth.uid));
       allow list: if hasPerm('manageAssignments') || (isSignedIn() && resource.data.authUid == request.auth.uid);
       allow create: if isValidId(submissionId) && isSignedIn() && isValidSubmission(incoming())
         && incoming().authUid == request.auth.uid
@@ -752,7 +756,7 @@ service cloud.firestore {
 
     // 9b. Fallback assignment submission files (used when static hosting like Netlify has no /api/uploads server)
     match /submissionFiles/{submissionId} {
-      allow get: if isValidId(submissionId) && (hasPerm('manageAssignments') || (isSignedIn() && existing().authUid == request.auth.uid));
+      allow get: if isValidId(submissionId) && (hasPerm('manageAssignments') || (isSignedIn() && resource != null && existing().authUid == request.auth.uid));
       allow list: if false;
       allow create: if isValidId(submissionId) && isSignedIn() && isValidSubmissionFile(incoming())
         && incoming().authUid == request.auth.uid

@@ -74,6 +74,7 @@ import {
   getAttendanceStatusMeta,
   getFeeStatusMeta,
   getPaymentStatusMeta,
+  isSubmissionFileRef,
   isValidHttpOrUploadUrl,
   isValidSubmissionFileUrl,
   maskCnic,
@@ -579,11 +580,26 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
       setSubmitError('This assignment has already been graded and locked.');
       return;
     }
+    if (submitAssignment.status === 'archived' && !existingSub) {
+      setSubmitError('This assignment has been archived and is no longer accepting submissions.');
+      return;
+    }
+    const batchMatches =
+      submitAssignment.batchId === 'ALL' || submitAssignment.batchId === student.batchId;
+    const courseMatches =
+      submitAssignment.courseId === 'ALL' || submitAssignment.courseId === student.courseId;
+    if (!batchMatches || !courseMatches) {
+      setSubmitError(
+        `This assignment is not assigned to your active batch (${student.batchName}). Please contact the institute admin.`
+      );
+      return;
+    }
 
     submitInFlightRef.current = true;
     setSubmitBusy(true);
+    let stage: 'upload' | 'save' = 'upload';
     try {
-      const subId = `${submitAssignment.id}_${student.studentId}`;
+      const subId = existingSub?.id || `${submitAssignment.id}_${student.studentId}`;
       let uploaded: {
         url: string;
         name: string;
@@ -599,18 +615,20 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         // Real backend JSON errors (400/401/403/413/500) are NEVER swallowed and are shown directly.
         if (uploadErr instanceof UploadUnavailableHtmlError) {
           uploaded = await uploadSubmissionFileToFirestore({
-            submissionId: subId,
+            submissionId: `${submitAssignment.id}_${student.studentId}`,
             assignmentId: submitAssignment.id,
             studentId: student.studentId,
             authUid: user.uid,
             courseId: student.courseId,
             batchId: student.batchId,
             file: submitFile,
+            existingFileExists: Boolean(existingSub && isSubmissionFileRef(existingSub.fileUrl)),
           });
         } else {
           throw uploadErr;
         }
       }
+      stage = 'save';
       const now = new Date();
       const submissionDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const submissionTime = now.toLocaleTimeString('en-US', {
@@ -666,12 +684,32 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
       showToast('Your assignment has been submitted successfully!');
       await loadAll();
     } catch (err) {
+      const code = (err as { code?: string })?.code || '';
       const msg = err instanceof Error ? err.message : 'Unable to submit assignment. Please try again.';
-      // Keep raw Firestore JSON error context friendly if rules reject it
-      if (msg.trim().startsWith('{')) {
-        setSubmitError('Permission denied while saving your submission. Please verify you are enrolled in this batch and your account is active.');
-      } else if (msg.toLowerCase().includes('permission')) {
-        setSubmitError('Permission denied while saving your submission. Please ensure this assignment belongs to your active batch.');
+      console.error('Assignment submission failed:', {
+        stage,
+        code,
+        assignmentId: submitAssignment.id,
+        assignmentBatchId: submitAssignment.batchId,
+        assignmentCourseId: submitAssignment.courseId,
+        studentDocId: student.id,
+        studentId: student.studentId,
+        studentBatchId: student.batchId,
+        studentCourseId: student.courseId,
+        studentStatus: student.status,
+        error: msg,
+      });
+
+      if (code === 'permission-denied' || msg.toLowerCase().includes('permission') || msg.trim().startsWith('{')) {
+        if (stage === 'upload') {
+          setSubmitError(
+            'Permission denied while uploading your assignment file. Please ensure your account is active, the file is a valid JPG/PNG/PDF, and this assignment belongs to your enrolled batch.'
+          );
+        } else {
+          setSubmitError(
+            'Permission denied while saving your submission record. Please ensure your student account is active and this assignment belongs to your active batch.'
+          );
+        }
       } else {
         setSubmitError(msg);
       }
