@@ -1,9 +1,11 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -13,6 +15,8 @@ import {
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from './firebase';
 import type {
+  AdmissionApplication,
+  AdmissionStatus,
   Course,
   FeeRecord,
   InstituteSettings,
@@ -27,10 +31,15 @@ import {
   INSTITUTE_MOTTO,
   INSTITUTE_NAME,
   buildDueDate,
+  cleanCnicDigits,
+  formatCnic,
   formatMonthLabel,
   generateDocId,
   normalizeTxKey,
 } from './utils';
+
+export const ADMISSIONS_WHATSAPP_NUMBER = '03702389854';
+export const ADMISSIONS_WHATSAPP_BASE_URL = 'https://wa.me/923702389854';
 
 export const DEFAULT_SETTINGS: InstituteSettings = {
   instituteName: INSTITUTE_NAME,
@@ -60,11 +69,189 @@ export async function loadPublicInfo(): Promise<PublicInfo | null> {
 
 export async function loadPublicCourses(): Promise<Course[]> {
   try {
-    const q = query(collection(db, 'courses'), where('status', '==', 'active'), limit(24));
+    const q = query(collection(db, 'courses'), where('status', '==', 'active'), limit(50));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) }));
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) }))
+      .sort((a, b) => a.title.localeCompare(b.title));
   } catch {
     return [];
+  }
+}
+
+export function subscribePublicCourses(
+  onCourses: (courses: Course[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'courses'), where('status', '==', 'active'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) }))
+        .sort((a, b) => a.title.localeCompare(b.title));
+      onCourses(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function deleteCourseDoc(courseId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'courses', courseId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `courses/${courseId}`);
+  }
+}
+
+export function buildAdmissionWhatsAppMessage(app: {
+  fullName: string;
+  fatherName: string;
+  cnic: string;
+  whatsappNumber: string;
+  courseName: string;
+  education: string;
+  address?: string;
+}): string {
+  const lines = [
+    'NEW ADMISSION REQUEST - LEARN & EARN HUB',
+    '',
+    `Student Name: ${app.fullName.trim()}`,
+    `Father Name: ${app.fatherName.trim()}`,
+    `CNIC: ${app.cnic.trim()}`,
+    `WhatsApp Number: ${app.whatsappNumber.trim()}`,
+    `Selected Course: ${app.courseName.trim()}`,
+    `Education: ${app.education.trim()}`,
+    `Address: ${(app.address || '').trim() || 'Not Provided'}`,
+  ];
+  return lines.join('\n');
+}
+
+export function buildAdmissionWhatsAppUrl(app: {
+  fullName: string;
+  fatherName: string;
+  cnic: string;
+  whatsappNumber: string;
+  courseName: string;
+  education: string;
+  address?: string;
+}): string {
+  const message = buildAdmissionWhatsAppMessage(app);
+  return `${ADMISSIONS_WHATSAPP_BASE_URL}?text=${encodeURIComponent(message)}`;
+}
+
+export async function submitAdmissionApplication(input: {
+  fullName: string;
+  fatherName: string;
+  cnic: string;
+  whatsappNumber: string;
+  course: Course;
+  education: string;
+  address?: string;
+}): Promise<{ id: string; application: Omit<AdmissionApplication, 'createdAt' | 'updatedAt'> }> {
+  const fullName = input.fullName.trim();
+  const fatherName = input.fatherName.trim();
+  const cnicDigits = cleanCnicDigits(input.cnic);
+  const whatsappNumber = input.whatsappNumber.trim();
+  const education = input.education.trim();
+  const address = (input.address || '').trim();
+
+  if (fullName.length < 2) {
+    throw new Error('Please enter the student full name.');
+  }
+  if (fatherName.length < 2) {
+    throw new Error('Please enter the father name.');
+  }
+  if (cnicDigits.length !== 13) {
+    throw new Error('Please enter a valid 13-digit CNIC / B-Form number (e.g. 35202-1234567-1).');
+  }
+  const phoneDigits = whatsappNumber.replace(/\D/g, '');
+  if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+    throw new Error('Please enter a valid WhatsApp number (e.g. 03001234567).');
+  }
+  if (education.length < 2) {
+    throw new Error('Please select or enter your education level.');
+  }
+
+  // Re-verify live course status before saving to avoid stale UI state
+  const courseRef = doc(db, 'courses', input.course.id);
+  const courseSnap = await getDoc(courseRef);
+  if (!courseSnap.exists()) {
+    throw new Error('This course is no longer available. Please refresh the page.');
+  }
+  const liveCourse = courseSnap.data() as Omit<Course, 'id'>;
+  if (liveCourse.status !== 'active' || liveCourse.admissionsOpen === false) {
+    throw new Error('Admissions for this course are currently closed.');
+  }
+
+  const cnicFormatted = formatCnic(cnicDigits);
+  const admissionId = `${cnicDigits}_${input.course.id}`;
+  const payload = {
+    fullName: fullName.slice(0, 120),
+    fatherName: fatherName.slice(0, 120),
+    cnic: cnicFormatted,
+    cnicDigits,
+    whatsappNumber: whatsappNumber.slice(0, 24),
+    courseId: input.course.id,
+    courseName: liveCourse.title.slice(0, 120),
+    courseFee: Math.max(0, Math.round(Number(liveCourse.defaultFee) || 0)),
+    education: education.slice(0, 120),
+    address: address.slice(0, 300),
+    status: 'pending' as const,
+    adminNote: '',
+    convertedStudentId: '',
+  };
+
+  try {
+    await setDoc(doc(db, 'admissions', admissionId), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const msg = err instanceof Error ? err.message : '';
+    if (
+      code === 'permission-denied' ||
+      code === 'already-exists' ||
+      msg.includes('permission-denied') ||
+      msg.includes('already-exists')
+    ) {
+      throw new Error(
+        `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
+      );
+    }
+    handleFirestoreError(err, OperationType.CREATE, `admissions/${admissionId}`);
+  }
+
+  return {
+    id: admissionId,
+    application: { id: admissionId, ...payload },
+  };
+}
+
+export async function updateAdmissionStatus(params: {
+  admissionId: string;
+  status: AdmissionStatus;
+  adminNote?: string;
+  convertedStudentId?: string;
+}): Promise<void> {
+  try {
+    const patch: Record<string, unknown> = {
+      status: params.status,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.adminNote !== undefined) {
+      patch.adminNote = params.adminNote.trim().slice(0, 500);
+    }
+    if (params.convertedStudentId !== undefined) {
+      patch.convertedStudentId = params.convertedStudentId.trim().slice(0, 32);
+    }
+    await updateDoc(doc(db, 'admissions', params.admissionId), patch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `admissions/${params.admissionId}`);
   }
 }
 
@@ -127,6 +314,8 @@ export async function seedStarterCourses(): Promise<void> {
       defaultFee: 2000,
       imageUrl: COURSE_IMAGES.web,
       status: 'active',
+      admissionsOpen: true,
+      allowCourseChange: false,
     },
     {
       title: 'Graphic Design & Branding',
@@ -138,6 +327,8 @@ export async function seedStarterCourses(): Promise<void> {
       defaultFee: 2000,
       imageUrl: COURSE_IMAGES.design,
       status: 'active',
+      admissionsOpen: true,
+      allowCourseChange: false,
     },
     {
       title: 'Digital Marketing & Freelancing',
@@ -149,6 +340,8 @@ export async function seedStarterCourses(): Promise<void> {
       defaultFee: 2000,
       imageUrl: COURSE_IMAGES.marketing,
       status: 'active',
+      admissionsOpen: true,
+      allowCourseChange: false,
     },
     {
       title: 'Office Management & E-Commerce',
@@ -160,6 +353,8 @@ export async function seedStarterCourses(): Promise<void> {
       defaultFee: 2000,
       imageUrl: CAMPUS_IMAGE,
       status: 'active',
+      admissionsOpen: true,
+      allowCourseChange: false,
     },
   ];
 

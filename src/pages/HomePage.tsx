@@ -13,8 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import { AdmissionModal } from '../components/AdmissionModal';
 import { BrandMark } from '../components/BrandMark';
-import { createContactInquiry, loadPublicCourses, loadPublicInfo } from '../lib/firestoreService';
+import { createContactInquiry, loadPublicInfo, subscribePublicCourses } from '../lib/firestoreService';
 import type { AppRoute, Course, PublicInfo } from '../lib/types';
 import {
   CAMPUS_IMAGE,
@@ -26,54 +27,12 @@ import {
   isValidHttpOrUploadUrl,
 } from '../lib/utils';
 
-const FALLBACK_COURSES: Array<{
-  id: string;
-  title: string;
-  code: string;
-  duration: string;
-  schedule: string;
-  description: string;
-  defaultFee: number;
-  imageUrl: string;
-}> = [
-  {
-    id: 'web-101',
-    title: 'Full-Stack Web Development',
-    code: 'WEB-101',
-    duration: '6 Months',
-    schedule: 'Mon – Thu · 8:00 PM PKT',
-    description:
-      'Responsive websites, JavaScript, React, backend APIs, and database deployment for freelance and full-time careers.',
-    defaultFee: 2000,
-    imageUrl: COURSE_IMAGES.web,
-  },
-  {
-    id: 'grd-102',
-    title: 'Graphic Design & Branding',
-    code: 'GRD-102',
-    duration: '4 Months',
-    schedule: 'Tue – Fri · 6:00 PM PKT',
-    description:
-      'Logo systems, visual identity, typography, social campaign layouts, and client-ready portfolio presentation.',
-    defaultFee: 2000,
-    imageUrl: COURSE_IMAGES.design,
-  },
-  {
-    id: 'mkt-103',
-    title: 'Digital Marketing & Freelancing',
-    code: 'MKT-103',
-    duration: '3 Months',
-    schedule: 'Mon – Wed · 7:00 PM PKT',
-    description:
-      'SEO fundamentals, paid campaigns, content strategy, reporting, and pitching clients on global platforms.',
-    defaultFee: 2000,
-    imageUrl: COURSE_IMAGES.marketing,
-  },
-];
-
 export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [courses, setCourses] = useState<Course[]>([]);
+  const [coursesLoading, setCoursesLoading] = useState(true);
+  const [coursesError, setCoursesError] = useState(false);
+  const [enrollingCourse, setEnrollingCourse] = useState<Course | null>(null);
   const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
   const [contactName, setContactName] = useState('');
   const [contactPhone, setContactPhone] = useState('');
@@ -83,14 +42,20 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
   const [contactFeedback, setContactFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
-    void (async () => {
-      const [c, info] = await Promise.all([loadPublicCourses(), loadPublicInfo()]);
-      setCourses(c);
-      setPublicInfo(info);
-    })();
+    void loadPublicInfo().then((info) => setPublicInfo(info));
+    const unsub = subscribePublicCourses(
+      (list) => {
+        setCourses(list);
+        setCoursesError(false);
+        setCoursesLoading(false);
+      },
+      () => {
+        setCoursesError(true);
+        setCoursesLoading(false);
+      }
+    );
+    return () => unsub();
   }, []);
-
-  const displayedCourses = courses.length > 0 ? courses : FALLBACK_COURSES;
 
   const handleContactSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -384,52 +349,112 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
             </p>
           </div>
 
-          <div className="mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
-            {displayedCourses.map((course, idx) => {
-              const imgSrc =
-                isValidHttpOrUploadUrl(course.imageUrl)
-                  ? course.imageUrl
-                  : Object.values(COURSE_IMAGES)[idx % 3];
-              return (
-                <article
-                  key={course.id}
-                  className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
-                >
-                  <div className="aspect-[4/3] bg-slate-100 overflow-hidden">
-                    <img
-                      src={imgSrc}
-                      alt={course.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="p-6 flex flex-col flex-1">
-                    <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
-                      <span className="font-mono text-[#1D4ED8]">{course.code}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{course.duration}</span>
-                    </div>
-                    <h3 className="mt-2 font-display text-lg font-bold text-[#0B192C]">
-                      {course.title}
-                    </h3>
-                    <p className="mt-2 text-sm text-slate-600 leading-relaxed flex-1">
-                      {course.description}
-                    </p>
-                    <div className="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between text-sm">
-                      <span className="text-xs text-slate-500 truncate pr-2">
-                        {course.schedule || 'Live Online Batch'}
+          {coursesLoading ? (
+            <div className="mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
+              {[1, 2, 3].map((k) => (
+                <div key={k} className="h-96 bg-slate-100 border border-slate-200 rounded-xl animate-pulse" />
+              ))}
+            </div>
+          ) : coursesError ? (
+            <div className="mt-10 p-10 bg-slate-50 border border-slate-200 rounded-xl text-center">
+              <p className="text-sm font-medium text-slate-700">
+                Unable to load courses right now. Please refresh the page in a moment.
+              </p>
+            </div>
+          ) : courses.length === 0 ? (
+            <div className="mt-10 p-12 bg-slate-50 border border-slate-200 rounded-xl text-center">
+              <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
+              <h3 className="mt-3 font-display text-lg font-bold text-[#0B192C]">
+                Courses Coming Soon
+              </h3>
+              <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
+                No active courses are currently published. Once the institute publishes courses from the Admin Panel, they will appear here automatically.
+              </p>
+            </div>
+          ) : (
+            <div className="mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
+              {courses.map((course, idx) => {
+                const imgSrc =
+                  isValidHttpOrUploadUrl(course.imageUrl)
+                    ? course.imageUrl
+                    : Object.values(COURSE_IMAGES)[idx % 3];
+                const isOpen = course.admissionsOpen !== false;
+                return (
+                  <article
+                    key={course.id}
+                    className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
+                  >
+                    <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
+                      <img
+                        src={imgSrc}
+                        alt={course.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                      <span
+                        className={`absolute top-3 right-3 text-xs font-semibold px-2.5 py-1 rounded border ${
+                          isOpen
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-slate-900/85 text-white border-slate-700'
+                        }`}
+                      >
+                        {isOpen ? 'Admissions Open' : 'Closed'}
                       </span>
-                      <span className="font-mono tabular-nums font-semibold text-[#0B192C] whitespace-nowrap shrink-0">
-                        {formatPKR(course.defaultFee)}/mo
-                      </span>
                     </div>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+                    <div className="p-6 flex flex-col flex-1">
+                      <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
+                        <span className="font-mono text-[#1D4ED8]">{course.code}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{course.duration}</span>
+                      </div>
+                      <h3 className="mt-2 font-display text-lg font-bold text-[#0B192C]">
+                        {course.title}
+                      </h3>
+                      <p className="mt-2 text-sm text-slate-600 leading-relaxed flex-1">
+                        {course.description}
+                      </p>
+                      <div className="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between text-sm">
+                        <span className="text-xs text-slate-500 truncate pr-2">
+                          {course.schedule || 'Live Online Batch'}
+                        </span>
+                        <span className="font-mono tabular-nums font-semibold text-[#0B192C] whitespace-nowrap shrink-0">
+                          {formatPKR(course.defaultFee)}/mo
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!isOpen}
+                        onClick={() => isOpen && setEnrollingCourse(course)}
+                        className={`mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors ${
+                          isOpen
+                            ? 'bg-[#1D4ED8] hover:bg-[#1E40AF] text-white'
+                            : 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                        }`}
+                      >
+                        {isOpen ? (
+                          <>
+                            Enroll Now
+                            <ArrowRight className="w-4 h-4" />
+                          </>
+                        ) : (
+                          'Admissions Closed'
+                        )}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
+
+      <AdmissionModal
+        open={Boolean(enrollingCourse)}
+        course={enrollingCourse}
+        allCourses={courses}
+        onClose={() => setEnrollingCourse(null)}
+      />
 
       {/* Portal Capabilities */}
       <section className="py-16 lg:py-24 bg-[#0B192C] text-white">

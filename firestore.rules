@@ -44,6 +44,10 @@ service cloud.firestore {
       return !(key in data) || isNum(data[key], minVal, maxVal);
     }
 
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
     function isSafeUrl(val, maxLen) {
       return val is string && val.size() <= maxLen && (
         val == '' ||
@@ -161,7 +165,7 @@ service cloud.firestore {
 
     function isValidCourse(d) {
       return d.keys().hasAll(['title', 'code', 'duration', 'description', 'defaultFee', 'status', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['title', 'code', 'category', 'duration', 'schedule', 'description', 'defaultFee', 'imageUrl', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['title', 'code', 'category', 'duration', 'schedule', 'description', 'defaultFee', 'imageUrl', 'status', 'admissionsOpen', 'allowCourseChange', 'createdAt', 'updatedAt'])
         && isStr(d.title, 2, 120)
         && isStr(d.code, 2, 24) && d.code.matches('^[A-Z0-9\\-]+$')
         && isOptStr(d, 'category', 60)
@@ -171,6 +175,36 @@ service cloud.firestore {
         && isNum(d.defaultFee, 0, 500000)
         && (!( 'imageUrl' in d ) || isSafeUrl(d.imageUrl, 300))
         && d.status in ['active', 'archived']
+        && isOptBool(d, 'admissionsOpen')
+        && isOptBool(d, 'allowCourseChange')
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAdmission(d) {
+      return d.keys().hasAll([
+          'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
+          'courseId', 'courseName', 'courseFee', 'education', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
+          'courseId', 'courseName', 'courseFee', 'education', 'address',
+          'status', 'adminNote', 'convertedStudentId', 'createdAt', 'updatedAt'
+        ])
+        && isStr(d.fullName, 2, 120)
+        && isStr(d.fatherName, 2, 120)
+        && isStr(d.cnic, 13, 20) && d.cnic.matches('^[0-9\\-]{13,15}$')
+        && isStr(d.cnicDigits, 13, 13) && d.cnicDigits.matches('^[0-9]{13}$')
+        && isStr(d.whatsappNumber, 7, 24)
+        && isValidId(d.courseId)
+        && isStr(d.courseName, 2, 120)
+        && isNum(d.courseFee, 0, 500000)
+        && isStr(d.education, 2, 120)
+        && isOptStr(d, 'address', 300)
+        && d.status in ['pending', 'contacted', 'approved', 'rejected']
+        && isOptStr(d, 'adminNote', 500)
+        && isOptStr(d, 'convertedStudentId', 32)
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -826,6 +860,35 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(messageId) && isOwner();
+    }
+
+    // 16. Course admission applications (public create with atomic duplicate guard; PII read restricted to Owner/permitted staff)
+    match /admissions/{admissionId} {
+      allow get, list: if hasPerm('viewStudents') || hasPerm('addStudents');
+      allow create: if isValidId(admissionId)
+        && isValidAdmission(incoming())
+        && admissionId == incoming().cnicDigits + '_' + incoming().courseId
+        && !exists(/databases/$(database)/documents/admissions/$(admissionId))
+        && incoming().status == 'pending'
+        && (!('convertedStudentId' in incoming()) || incoming().convertedStudentId == '')
+        && (!('adminNote' in incoming()) || incoming().adminNote == '')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
+        && (
+          !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
+          get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
+        );
+      allow update: if isValidId(admissionId)
+        && (hasPerm('addStudents') || hasPerm('editStudents'))
+        && isValidAdmission(incoming())
+        && incoming().cnicDigits == existing().cnicDigits
+        && incoming().courseId == existing().courseId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'convertedStudentId', 'updatedAt']);
+      allow delete: if isValidId(admissionId) && isOwner();
     }
   }
 }

@@ -44,6 +44,8 @@ export interface Course {
   defaultFee: number;
   imageUrl?: string;
   status: 'active' | 'archived';
+  admissionsOpen?: boolean;
+  allowCourseChange?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -275,6 +277,27 @@ export interface StaffAuditLog {
   targetId?: string;
   details: string;
   createdAt?: unknown;
+}
+
+export type AdmissionStatus = 'pending' | 'contacted' | 'approved' | 'rejected';
+
+export interface AdmissionApplication {
+  id: string;
+  fullName: string;
+  fatherName: string;
+  cnic: string;
+  cnicDigits: string;
+  whatsappNumber: string;
+  courseId: string;
+  courseName: string;
+  courseFee: number;
+  education: string;
+  address?: string;
+  status: AdmissionStatus;
+  adminNote?: string;
+  convertedStudentId?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type AppRoute = 'home' | 'student-login' | 'admin-login' | 'student-dashboard' | 'admin-dashboard';

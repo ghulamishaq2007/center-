@@ -3,16 +3,19 @@ import {
   BookOpen,
   CalendarCheck,
   CheckCircle2,
+  ClipboardList,
   CreditCard,
   FileBarChart2,
   Layers,
   LayoutDashboard,
   LogOut,
   Menu,
+  Pencil,
   Plus,
   Search,
   Settings,
   ShieldCheck,
+  Trash2,
   UserCog,
   UserPlus,
   Users,
@@ -49,6 +52,7 @@ import {
   PaymentVerificationSection,
   ReportsSection,
 } from '../components/admin/AdminPaymentsAndReports';
+import { AdmissionsSection } from '../components/admin/AdmissionsSection';
 import { StaffManagementSection } from '../components/admin/StaffManagementSection';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -60,12 +64,15 @@ import {
 } from '../lib/firebase';
 import {
   DEFAULT_SETTINGS,
+  deleteCourseDoc,
   loadInstituteSettings,
   seedStarterCourses,
+  updateAdmissionStatus,
 } from '../lib/firestoreService';
 import { ROLE_META } from '../lib/staffConfig';
 import { logStaffActivity } from '../lib/staffService';
 import type {
+  AdmissionApplication,
   AppRoute,
   Assignment,
   AttendanceRecord,
@@ -99,6 +106,7 @@ import {
 
 type AdminSection =
   | 'dashboard'
+  | 'admissions'
   | 'students'
   | 'add-student'
   | 'courses'
@@ -114,6 +122,7 @@ type AdminSection =
 
 const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'admissions', label: 'Admissions', icon: ClipboardList },
   { id: 'students', label: 'Student Management', icon: Users },
   { id: 'add-student', label: 'Add Student', icon: UserPlus },
   { id: 'courses', label: 'Courses', icon: BookOpen },
@@ -149,6 +158,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [resetRequests, setResetRequests] = useState<PasswordResetRequest[]>([]);
   const [contactMessages, setContactMessages] = useState<ContactMessage[]>([]);
+  const [admissions, setAdmissions] = useState<AdmissionApplication[]>([]);
+  const [convertingAdmissionId, setConvertingAdmissionId] = useState<string | null>(null);
 
   // Student search & edit
   const [studentSearch, setStudentSearch] = useState('');
@@ -176,6 +187,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
   // Courses form
   const [courseModalOpen, setCourseModalOpen] = useState(false);
+  const [editingCourse, setEditingCourse] = useState<Course | null>(null);
+  const [deletingCourse, setDeletingCourse] = useState<Course | null>(null);
+  const [courseImageFile, setCourseImageFile] = useState<File | null>(null);
+  const [courseSaving, setCourseSaving] = useState(false);
+  const [courseError, setCourseError] = useState('');
   const [courseForm, setCourseForm] = useState({
     title: '',
     code: '',
@@ -184,6 +200,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     schedule: 'Mon – Thu · 8:00 PM PKT',
     description: '',
     defaultFee: '2000',
+    imageUrl: COURSE_IMAGES.web,
+    status: 'active' as 'active' | 'archived',
+    admissionsOpen: true,
+    allowCourseChange: false,
   });
 
   // Batches form
@@ -244,6 +264,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         case 'dashboard':
         case 'batches':
           return true;
+        case 'admissions':
+          return canSeeStudents || canAddStudents;
         case 'students':
           return canSeeStudents;
         case 'add-student':
@@ -309,6 +331,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         nSnap,
         rSnap,
         mSnap,
+        admSnap,
       ] = await Promise.all([
         loadInstituteSettings(),
         getDocs(query(collection(db, 'courses'), limit(100))),
@@ -322,6 +345,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         canSendNotifications ? getDocs(query(collection(db, 'notifications'), limit(150))) : Promise.resolve(null),
         canSendNotifications ? getDocs(query(collection(db, 'passwordResetRequests'), limit(100))) : Promise.resolve(null),
         canSendNotifications ? getDocs(query(collection(db, 'contactMessages'), limit(100))) : Promise.resolve(null),
+        canSeeStudents || canAddStudents ? getDocs(query(collection(db, 'admissions'), limit(300))) : Promise.resolve(null),
       ]);
 
       setSettings(cfg);
@@ -348,13 +372,30 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       setNotifications(nSnap ? nSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) })) : []);
       setResetRequests(rSnap ? rSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PasswordResetRequest, 'id'>) })) : []);
       setContactMessages(mSnap ? mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ContactMessage, 'id'>) })) : []);
+      setAdmissions(
+        admSnap
+          ? admSnap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<AdmissionApplication, 'id'>) }))
+              .sort((a, b) => {
+                const ta =
+                  a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
+                    ? (a.createdAt as { toMillis: () => number }).toMillis()
+                    : 0;
+                const tb =
+                  b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
+                    ? (b.createdAt as { toMillis: () => number }).toMillis()
+                    : 0;
+                return tb - ta;
+              })
+          : []
+      );
     } catch (err) {
       console.error('Admin load error:', err);
       showToast('Some data could not be loaded. Check database permissions.');
     } finally {
       setLoading(false);
     }
-  }, [user, canSeeStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications]);
+  }, [user, canSeeStudents, canAddStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications]);
 
   useEffect(() => {
     void loadAll();
@@ -384,6 +425,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     const collectedFee = monthFees.reduce((acc, f) => acc + f.approvedPaid, 0);
     const outstandingFee = monthFees.reduce((acc, f) => acc + f.remainingFee, 0);
     const pendingPayments = payments.filter((p) => p.status === 'under_review').length;
+    const pendingAdmissions = admissions.filter((a) => a.status === 'pending').length;
 
     return {
       totalStudents: students.length,
@@ -395,8 +437,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       collectedFee,
       outstandingFee,
       pendingPayments,
+      pendingAdmissions,
     };
-  }, [students, courses, attendance, fees, payments]);
+  }, [students, courses, attendance, fees, payments, admissions]);
 
   const feeChartData = useMemo(() => {
     const byMonth = new Map<string, { month: string; Expected: number; Collected: number }>();
@@ -534,6 +577,26 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       }
 
       await batch.commit();
+
+      if (convertingAdmissionId) {
+        try {
+          await updateAdmissionStatus({
+            admissionId: convertingAdmissionId,
+            status: 'approved',
+            convertedStudentId: newId,
+          });
+          await logStaffActivity(auditActor, {
+            action: 'admission_converted',
+            targetType: 'admissions',
+            targetId: convertingAdmissionId,
+            details: `Converted approved admission to student ${newSt.fullName.trim()} (${newId}).`,
+          });
+        } catch (convErr) {
+          console.error('Could not link admission record:', convErr);
+        }
+        setConvertingAdmissionId(null);
+      }
+
       await logStaffActivity(auditActor, {
         action: 'student_created',
         targetType: 'students',
@@ -618,29 +681,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     await loadAll();
   };
 
-  const handleCreateCourse = async (e: FormEvent) => {
-    e.preventDefault();
-    const id = courseForm.code.trim().toLowerCase().replace(/[^a-z0-9\-]/g, '') || generateDocId('crs');
-    await setDoc(doc(db, 'courses', id), {
-      title: courseForm.title.trim().slice(0, 120),
-      code: courseForm.code.trim().toUpperCase().replace(/[^A-Z0-9\-]/g, '').slice(0, 24) || 'CRS-100',
-      category: courseForm.category.trim().slice(0, 60),
-      duration: courseForm.duration.trim().slice(0, 60),
-      schedule: courseForm.schedule.trim().slice(0, 120),
-      description: courseForm.description.trim().slice(0, 800),
-      defaultFee: Math.max(0, Math.round(Number(courseForm.defaultFee) || 2000)),
-      imageUrl: COURSE_IMAGES.web,
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await logStaffActivity(auditActor, {
-      action: 'course_created',
-      targetType: 'courses',
-      targetId: id,
-      details: `Created course "${courseForm.title.trim()}" (${courseForm.code.trim().toUpperCase()}).`,
-    });
-    setCourseModalOpen(false);
+  const openAddCourseModal = () => {
+    setEditingCourse(null);
+    setCourseImageFile(null);
+    setCourseError('');
     setCourseForm({
       title: '',
       code: '',
@@ -649,9 +693,175 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       schedule: 'Mon – Thu · 8:00 PM PKT',
       description: '',
       defaultFee: String(settings.defaultMonthlyFee || 2000),
+      imageUrl: COURSE_IMAGES.web,
+      status: 'active',
+      admissionsOpen: true,
+      allowCourseChange: false,
     });
-    showToast('Course added.');
-    await loadAll();
+    setCourseModalOpen(true);
+  };
+
+  const openEditCourseModal = (course: Course) => {
+    setEditingCourse(course);
+    setCourseImageFile(null);
+    setCourseError('');
+    setCourseForm({
+      title: course.title,
+      code: course.code,
+      category: course.category || 'Digital Skills',
+      duration: course.duration,
+      schedule: course.schedule || '',
+      description: course.description,
+      defaultFee: String(course.defaultFee),
+      imageUrl: course.imageUrl || COURSE_IMAGES.web,
+      status: course.status,
+      admissionsOpen: course.admissionsOpen !== false,
+      allowCourseChange: Boolean(course.allowCourseChange),
+    });
+    setCourseModalOpen(true);
+  };
+
+  const handleSaveCourse = async (e: FormEvent) => {
+    e.preventDefault();
+    setCourseError('');
+    const title = courseForm.title.trim();
+    const code = courseForm.code.trim().toUpperCase().replace(/[^A-Z0-9\-]/g, '');
+    if (title.length < 2) {
+      setCourseError('Course title must be at least 2 characters.');
+      return;
+    }
+    if (code.length < 2) {
+      setCourseError('Course code must be at least 2 alphanumeric characters (e.g. WEB-101).');
+      return;
+    }
+    if (courseForm.description.trim().length < 5) {
+      setCourseError('Course description must be at least 5 characters.');
+      return;
+    }
+
+    setCourseSaving(true);
+    try {
+      let imageUrl = courseForm.imageUrl.trim();
+      if (courseImageFile) {
+        const uploaded = await uploadFileSecurely(courseImageFile, 'photo');
+        imageUrl = uploaded.url;
+      } else if (imageUrl && !isValidHttpOrUploadUrl(imageUrl)) {
+        setCourseError('Course image URL must start with https:// or be an uploaded file.');
+        setCourseSaving(false);
+        return;
+      }
+
+      const payload = {
+        title: title.slice(0, 120),
+        code: code.slice(0, 24),
+        category: courseForm.category.trim().slice(0, 60),
+        duration: courseForm.duration.trim().slice(0, 60),
+        schedule: courseForm.schedule.trim().slice(0, 120),
+        description: courseForm.description.trim().slice(0, 800),
+        defaultFee: Math.max(0, Math.round(Number(courseForm.defaultFee) || 0)),
+        imageUrl: imageUrl || COURSE_IMAGES.web,
+        status: courseForm.status,
+        admissionsOpen: courseForm.admissionsOpen,
+        allowCourseChange: courseForm.allowCourseChange,
+      };
+
+      if (editingCourse) {
+        await updateDoc(doc(db, 'courses', editingCourse.id), {
+          ...payload,
+          updatedAt: serverTimestamp(),
+        });
+        await logStaffActivity(auditActor, {
+          action: 'course_updated',
+          targetType: 'courses',
+          targetId: editingCourse.id,
+          details: `Updated course "${payload.title}" (${payload.code}) — Admissions ${payload.admissionsOpen ? 'Open' : 'Closed'}.`,
+        });
+        showToast('Course updated. Public website refreshed.');
+      } else {
+        const id = code.toLowerCase().replace(/[^a-z0-9\-]/g, '') || generateDocId('crs');
+        await setDoc(doc(db, 'courses', id), {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await logStaffActivity(auditActor, {
+          action: 'course_created',
+          targetType: 'courses',
+          targetId: id,
+          details: `Created course "${payload.title}" (${payload.code}).`,
+        });
+        showToast('Course added and published to the homepage.');
+      }
+
+      setCourseModalOpen(false);
+      setEditingCourse(null);
+      setCourseImageFile(null);
+      await loadAll();
+    } catch (err) {
+      setCourseError(err instanceof Error ? err.message : 'Unable to save course.');
+    } finally {
+      setCourseSaving(false);
+    }
+  };
+
+  const handleToggleCourseAdmissions = async (course: Course) => {
+    const nextOpen = course.admissionsOpen === false;
+    try {
+      await updateDoc(doc(db, 'courses', course.id), {
+        admissionsOpen: nextOpen,
+        updatedAt: serverTimestamp(),
+      });
+      await logStaffActivity(auditActor, {
+        action: 'course_updated',
+        targetType: 'courses',
+        targetId: course.id,
+        details: `Set admissions for "${course.title}" to ${nextOpen ? 'Open' : 'Closed'}.`,
+      });
+      showToast(`"${course.title}" admissions ${nextOpen ? 'opened' : 'closed'}.`);
+      await loadAll();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `courses/${course.id}`);
+    }
+  };
+
+  const handleConfirmDeleteCourse = async () => {
+    if (!deletingCourse) return;
+    try {
+      await deleteCourseDoc(deletingCourse.id);
+      await logStaffActivity(auditActor, {
+        action: 'course_deleted',
+        targetType: 'courses',
+        targetId: deletingCourse.id,
+        details: `Deleted course "${deletingCourse.title}" (${deletingCourse.code}).`,
+      });
+      showToast(`Course "${deletingCourse.title}" deleted.`);
+      setDeletingCourse(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete course.');
+    }
+  };
+
+  const handleConvertAdmissionToStudent = (app: AdmissionApplication) => {
+    setConvertingAdmissionId(app.id);
+    setNewSt({
+      fullName: app.fullName,
+      fatherName: app.fatherName,
+      cnic: app.cnic,
+      phone: app.whatsappNumber,
+      loginEmail: '',
+      courseId: app.courseId,
+      batchId: batches.find((b) => b.courseId === app.courseId)?.id || '',
+      admissionDate: currentDateKey(),
+      monthlyFee: String(app.courseFee),
+      discount: '0',
+      scholarshipNote: '',
+      initialPassword: '',
+      issueVoucher: true,
+    });
+    setAddStError('');
+    setSection('add-student');
+    showToast(`Pre-filled enrollment form for ${app.fullName}. Review and create account.`);
   };
 
   const handleCreateBatch = async (e: FormEvent) => {
@@ -935,6 +1145,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   <Icon className="w-4 h-4 shrink-0" />
                   <span className="truncate">{item.label}</span>
                 </span>
+                {item.id === 'admissions' && stats.pendingAdmissions > 0 && (
+                  <span className="text-xs font-mono bg-blue-400 text-[#0B192C] font-bold px-1.5 py-0.5 rounded shrink-0">
+                    {stats.pendingAdmissions}
+                  </span>
+                )}
                 {item.id === 'payments' && stats.pendingPayments > 0 && (
                   <span className="text-xs font-mono bg-amber-500 text-[#0B192C] font-bold px-1.5 py-0.5 rounded shrink-0">
                     {stats.pendingPayments}
@@ -1260,12 +1475,40 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                 </div>
               )}
 
+              {/* 2b. ADMISSIONS */}
+              {section === 'admissions' && (canSeeStudents || canAddStudents) && (
+                <AdmissionsSection
+                  admissions={admissions}
+                  courses={courses}
+                  canManage={canAddStudents || canEditStudents}
+                  canAddStudents={canAddStudents}
+                  actor={auditActor}
+                  onRefresh={loadAll}
+                  onToast={showToast}
+                  onConvertToStudent={handleConvertAdmissionToStudent}
+                />
+              )}
+
               {/* 3. ADD STUDENT */}
               {section === 'add-student' && canAddStudents && (
                 <form
                   onSubmit={handleAddStudent}
                   className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 max-w-4xl space-y-5 animate-fade-up"
                 >
+                  {convertingAdmissionId && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-blue-50 border border-blue-200 rounded-lg text-sm text-[#0B192C]">
+                      <span>
+                        Converting an approved admission request into an official student account.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setConvertingAdmissionId(null)}
+                        className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+                      >
+                        Unlink admission
+                      </button>
+                    </div>
+                  )}
                   <div>
                     <h2 className="font-display text-xl font-bold text-[#0B192C]">
                       Enroll New Student
@@ -1455,8 +1698,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 4. COURSES */}
               {section === 'courses' && canManageBatches && (
                 <div className="space-y-4 animate-fade-up">
-                  <div className="flex justify-between items-center">
-                    <p className="text-sm text-slate-600">Courses automatically appear on the public homepage.</p>
+                  <div className="flex flex-wrap justify-between items-center gap-3">
+                    <p className="text-sm text-slate-600">
+                      All active courses sync live to the public website with Enroll Now forms.
+                    </p>
                     <div className="flex gap-2">
                       {courses.length === 0 && (
                         <button
@@ -1469,7 +1714,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       )}
                       <button
                         type="button"
-                        onClick={() => setCourseModalOpen(true)}
+                        onClick={openAddCourseModal}
                         className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
                       >
                         <Plus className="w-4 h-4" />
@@ -1477,18 +1722,85 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       </button>
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {courses.map((c) => (
-                      <div key={c.id} className="bg-white border border-slate-200 rounded-xl p-5">
-                        <p className="text-xs font-mono text-[#1D4ED8]">{c.code} · {c.duration}</p>
-                        <h3 className="mt-1 font-display text-base font-bold text-[#0B192C]">{c.title}</h3>
-                        <p className="mt-2 text-sm text-slate-600">{c.description}</p>
-                        <p className="mt-4 pt-3 border-t border-slate-100 font-mono text-sm font-semibold text-[#0B192C]">
-                          Default Fee: {formatPKR(c.defaultFee)}/mo
-                        </p>
-                      </div>
-                    ))}
-                  </div>
+                  {courses.length === 0 ? (
+                    <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+                      <p className="text-sm text-slate-500">
+                        No courses found. Add a course or load starter courses to publish them on the homepage.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {courses.map((c) => {
+                        const isOpen = c.admissionsOpen !== false;
+                        const imgSrc = isValidHttpOrUploadUrl(c.imageUrl) ? c.imageUrl : COURSE_IMAGES.web;
+                        return (
+                          <div key={c.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+                            <div className="relative h-36 bg-slate-100">
+                              <img src={imgSrc} alt={c.title} className="w-full h-full object-cover" />
+                              <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                                {c.status === 'archived' && (
+                                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-white">
+                                    Hidden
+                                  </span>
+                                )}
+                                <span
+                                  className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                                    isOpen
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : 'bg-slate-900/85 text-white border-slate-700'
+                                  }`}
+                                >
+                                  {isOpen ? 'Admissions Open' : 'Closed'}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="p-5 flex flex-col flex-1">
+                              <p className="text-xs font-mono text-[#1D4ED8]">{c.code} · {c.duration}</p>
+                              <h3 className="mt-1 font-display text-base font-bold text-[#0B192C]">{c.title}</h3>
+                              <p className="mt-2 text-sm text-slate-600 line-clamp-3 flex-1">{c.description}</p>
+                              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                                <span className="font-mono text-sm font-semibold text-[#0B192C]">
+                                  {formatPKR(c.defaultFee)}/mo
+                                </span>
+                                {c.allowCourseChange && (
+                                  <span className="text-[11px] text-slate-500">Course editable</span>
+                                )}
+                              </div>
+                              <div className="mt-3 flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCourseAdmissions(c)}
+                                  className={`flex-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border ${
+                                    isOpen
+                                      ? 'text-amber-800 bg-amber-50 hover:bg-amber-100 border-amber-200'
+                                      : 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                                  }`}
+                                >
+                                  {isOpen ? 'Close Admissions' : 'Open Admissions'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditCourseModal(c)}
+                                  className="p-1.5 text-slate-600 hover:text-[#1D4ED8] border border-slate-200 hover:bg-slate-50 rounded-lg"
+                                  title="Edit course"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeletingCourse(c)}
+                                  className="p-1.5 text-slate-600 hover:text-red-700 border border-slate-200 hover:bg-red-50 rounded-lg"
+                                  title="Delete course"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1897,40 +2209,185 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         )}
       </Modal>
 
-      {/* Add Course Modal */}
-      <Modal open={courseModalOpen} onClose={() => setCourseModalOpen(false)} title="Add New Course" size="md">
-        <form onSubmit={handleCreateCourse} className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
+      {/* Add / Edit Course Modal */}
+      <Modal
+        open={courseModalOpen}
+        onClose={() => {
+          setCourseModalOpen(false);
+          setEditingCourse(null);
+        }}
+        title={editingCourse ? 'Edit Course' : 'Add New Course'}
+        subtitle={editingCourse ? editingCourse.code : 'Published active courses appear immediately on the public website.'}
+        size="lg"
+      >
+        <form onSubmit={handleSaveCourse} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Course Title</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Course Title *</label>
               <input type="text" required value={courseForm.title} onChange={(e) => setCourseForm({ ...courseForm, title: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Course Code</label>
-              <input type="text" required value={courseForm.code} onChange={(e) => setCourseForm({ ...courseForm, code: e.target.value.toUpperCase() })} placeholder="WEB-101" className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg" />
+              <label className="block text-xs font-medium text-slate-600 mb-1">Course Code *</label>
+              <input
+                type="text"
+                required
+                value={courseForm.code}
+                onChange={(e) => setCourseForm({ ...courseForm, code: e.target.value.toUpperCase() })}
+                placeholder="WEB-101"
+                className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+              />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Duration</label>
-              <input type="text" required value={courseForm.duration} onChange={(e) => setCourseForm({ ...courseForm, duration: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
+              <label className="block text-xs font-medium text-slate-600 mb-1">Duration *</label>
+              <input type="text" required value={courseForm.duration} onChange={(e) => setCourseForm({ ...courseForm, duration: e.target.value })} placeholder="3 Months" className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Default Fee (PKR)</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Course Fee (PKR / month) *</label>
               <input type="number" min={0} required value={courseForm.defaultFee} onChange={(e) => setCourseForm({ ...courseForm, defaultFee: e.target.value })} className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg" />
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Category</label>
+              <input type="text" value={courseForm.category} onChange={(e) => setCourseForm({ ...courseForm, category: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Visibility Status</label>
+              <select
+                value={courseForm.status}
+                onChange={(e) => setCourseForm({ ...courseForm, status: e.target.value as 'active' | 'archived' })}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="active">Active (Visible on Homepage)</option>
+                <option value="archived">Archived (Hidden)</option>
+              </select>
+            </div>
           </div>
+
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Schedule</label>
-            <input type="text" value={courseForm.schedule} onChange={(e) => setCourseForm({ ...courseForm, schedule: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
+            <input type="text" value={courseForm.schedule} onChange={(e) => setCourseForm({ ...courseForm, schedule: e.target.value })} placeholder="Mon – Thu · 8:00 PM PKT" className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
           </div>
+
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Description</label>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Description *</label>
             <textarea rows={3} required value={courseForm.description} onChange={(e) => setCourseForm({ ...courseForm, description: e.target.value })} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
           </div>
+
+          <div className="space-y-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+            <label className="block text-xs font-medium text-slate-700">Course Cover Image</label>
+            <input
+              type="text"
+              value={courseForm.imageUrl}
+              onChange={(e) => setCourseForm({ ...courseForm, imageUrl: e.target.value })}
+              placeholder="https://... or upload an image below"
+              className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+            />
+            <input
+              type="file"
+              accept="image/jpeg,image/png"
+              onChange={(e) => setCourseImageFile(e.target.files?.[0] || null)}
+              className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-[#1D4ED8]"
+            />
+            <div className="flex flex-wrap gap-2 pt-1">
+              {[
+                { label: 'Web Dev', url: COURSE_IMAGES.web },
+                { label: 'Design', url: COURSE_IMAGES.design },
+                { label: 'Marketing', url: COURSE_IMAGES.marketing },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    setCourseImageFile(null);
+                    setCourseForm({ ...courseForm, imageUrl: preset.url });
+                  }}
+                  className="text-[11px] font-medium px-2.5 py-1 bg-white border border-slate-200 hover:border-[#1D4ED8] rounded text-slate-700"
+                >
+                  Use {preset.label} Cover
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <label className="flex items-center gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={courseForm.admissionsOpen}
+                onChange={(e) => setCourseForm({ ...courseForm, admissionsOpen: e.target.checked })}
+                className="rounded border-slate-300 text-[#1D4ED8]"
+              />
+              <span className="font-medium text-[#0B192C]">Admissions Open</span>
+            </label>
+            <label className="flex items-center gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={courseForm.allowCourseChange}
+                onChange={(e) => setCourseForm({ ...courseForm, allowCourseChange: e.target.checked })}
+                className="rounded border-slate-300 text-[#1D4ED8]"
+              />
+              <span className="text-slate-700">Allow course change in form</span>
+            </label>
+          </div>
+
+          {courseError && (
+            <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
+              {courseError}
+            </div>
+          )}
+
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setCourseModalOpen(false)} className="px-4 py-2 text-sm border border-slate-200 rounded-lg">Cancel</button>
-            <button type="submit" className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] rounded-lg">Save Course</button>
+            <button
+              type="button"
+              onClick={() => {
+                setCourseModalOpen(false);
+                setEditingCourse(null);
+              }}
+              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={courseSaving}
+              className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+            >
+              {courseSaving ? 'Saving...' : editingCourse ? 'Save Changes' : 'Save Course'}
+            </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Delete Course Confirmation Modal */}
+      <Modal
+        open={Boolean(deletingCourse)}
+        onClose={() => setDeletingCourse(null)}
+        title="Delete Course"
+        subtitle={deletingCourse?.title}
+        size="sm"
+      >
+        {deletingCourse && (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600">
+              Are you sure you want to delete <strong>{deletingCourse.title}</strong> ({deletingCourse.code})? It will be removed from the public Courses section immediately.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeletingCourse(null)}
+                className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteCourse}
+                className="px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
+              >
+                Delete Course
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* Add Batch Modal */}

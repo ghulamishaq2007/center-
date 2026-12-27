@@ -75,6 +75,8 @@
         "defaultFee": { "type": "number" },
         "imageUrl": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["active", "archived"] },
+        "admissionsOpen": { "type": "boolean" },
+        "allowCourseChange": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -424,6 +426,42 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["actorUid", "actorEmail", "actorName", "actorRole", "action", "targetType", "details", "createdAt"]
+    },
+    "AdmissionApplication": {
+      "title": "AdmissionApplication",
+      "description": "Public course admission application saved prior to WhatsApp submission. Keyed deterministically by cnicDigits_courseId to prevent duplicates.",
+      "type": "object",
+      "properties": {
+        "fullName": { "type": "string", "maxLength": 120 },
+        "fatherName": { "type": "string", "maxLength": 120 },
+        "cnic": { "type": "string", "maxLength": 20, "pattern": "^[0-9\\-]{13,15}$" },
+        "cnicDigits": { "type": "string", "maxLength": 13, "pattern": "^[0-9]{13}$" },
+        "whatsappNumber": { "type": "string", "maxLength": 24 },
+        "courseId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseName": { "type": "string", "maxLength": 120 },
+        "courseFee": { "type": "number" },
+        "education": { "type": "string", "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "contacted", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "convertedStudentId": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "fullName",
+        "fatherName",
+        "cnic",
+        "cnicDigits",
+        "whatsappNumber",
+        "courseId",
+        "courseName",
+        "courseFee",
+        "education",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -433,6 +471,7 @@
     "/settings/{settingId}": { "schema": "InstituteSettings", "description": "Institute & payment account configuration" },
     "/publicInfo/{docId}": { "schema": "PublicInfo", "description": "Public institute metadata for homepage" },
     "/courses/{courseId}": { "schema": "Course", "description": "Institute courses catalog" },
+    "/admissions/{admissionId}": { "schema": "AdmissionApplication", "description": "Course admission requests submitted via homepage WhatsApp enrollment form" },
     "/batches/{batchId}": { "schema": "Batch", "description": "Course batches and class timings" },
     "/students/{studentId}": { "schema": "Student", "description": "Private student profiles with PII" },
     "/attendance/{recordId}": { "schema": "AttendanceRecord", "description": "Daily attendance logs" },
