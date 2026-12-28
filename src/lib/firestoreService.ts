@@ -49,9 +49,9 @@ export const DEFAULT_SETTINGS: InstituteSettings = {
   defaultMonthlyFee: 2000,
   dueDayOfMonth: 10,
   jazzCashTitle: 'LEARN & EARN HUB',
-  jazzCashNumber: 'Configure in Settings',
+  jazzCashNumber: '03702389854',
   easyPaisaTitle: 'LEARN & EARN HUB',
-  easyPaisaNumber: 'Configure in Settings',
+  easyPaisaNumber: '03702389854',
   paymentInstructions:
     'Send your exact monthly fee via JazzCash or EasyPaisa. Keep the confirmation screenshot showing the Transaction ID and submit it below for admin verification within 24 hours.',
   contactPhone: '+92 300 0000000',
@@ -353,7 +353,16 @@ export async function loadInstituteSettings(): Promise<InstituteSettings> {
   try {
     const snap = await getDoc(doc(db, 'settings', 'institute'));
     if (snap.exists()) {
-      return { ...DEFAULT_SETTINGS, ...(snap.data() as Partial<InstituteSettings>) };
+      const loaded = { ...DEFAULT_SETTINGS, ...(snap.data() as Partial<InstituteSettings>) };
+      const normalizeAccountNumber = (val: string | undefined) => {
+        const clean = (val || '').trim();
+        return !clean || clean.toLowerCase() === 'configure in settings' ? '03702389854' : clean;
+      };
+      return {
+        ...loaded,
+        jazzCashNumber: normalizeAccountNumber(loaded.jazzCashNumber),
+        easyPaisaNumber: normalizeAccountNumber(loaded.easyPaisaNumber),
+      };
     }
     return DEFAULT_SETTINGS;
   } catch (err) {

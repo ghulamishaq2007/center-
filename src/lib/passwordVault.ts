@@ -1,0 +1,195 @@
+import {
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  type User,
+} from 'firebase/auth';
+import { googleProvider } from './firebase';
+
+function resolveVaultEndpoint(path: string): string {
+  const rawBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  return rawBase ? `${rawBase}${path}` : path;
+}
+
+async function parseJsonSafe<T>(response: Response): Promise<T | null> {
+  const text = await response.text();
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!text.trim() || !contentType.includes('application/json')) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+export interface VaultStatusResult {
+  configured: boolean;
+  studentIds: string[];
+  unavailableReason?: string;
+}
+
+export async function fetchPasswordVaultStatus(user: User): Promise<VaultStatusResult> {
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch(resolveVaultEndpoint('/api/admin/password-vault/status'), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+    });
+    const data = await parseJsonSafe<{
+      configured?: boolean;
+      studentIds?: string[];
+      message?: string;
+      error?: string;
+    }>(res);
+    if (!res.ok || !data) {
+      return {
+        configured: false,
+        studentIds: [],
+        unavailableReason:
+          data?.error ||
+          'Password vault backend is not available on this host. Set up the Node server and PASSWORD_VAULT_KEY to enable it.',
+      };
+    }
+    return {
+      configured: Boolean(data.configured),
+      studentIds: Array.isArray(data.studentIds) ? data.studentIds : [],
+      unavailableReason: data.configured ? undefined : data.message,
+    };
+  } catch {
+    return {
+      configured: false,
+      studentIds: [],
+      unavailableReason: 'Could not reach the password vault backend server.',
+    };
+  }
+}
+
+export async function saveInitialPasswordToVault(params: {
+  user: User;
+  studentId: string;
+  authUid?: string;
+  email?: string;
+  password: string;
+}): Promise<{ ok: boolean; code?: string; error?: string }> {
+  try {
+    const token = await params.user.getIdToken();
+    const res = await fetch(resolveVaultEndpoint('/api/admin/password-vault'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+      body: JSON.stringify({
+        studentId: params.studentId,
+        authUid: params.authUid,
+        email: params.email,
+        password: params.password,
+      }),
+    });
+    const data = await parseJsonSafe<{ saved?: boolean; code?: string; error?: string }>(res);
+    if (!res.ok || !data?.saved) {
+      return {
+        ok: false,
+        code: data?.code,
+        error:
+          data?.error ||
+          'Password vault is not available yet. Initial password was not saved to the vault.',
+      };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to reach the password vault backend. Initial password was not saved to the vault.',
+    };
+  }
+}
+
+export async function revealStudentPasswordFromVault(params: {
+  user: User;
+  studentId: string;
+  forceTokenRefresh?: boolean;
+}): Promise<{ ok: true; password: string; updatedAt?: string } | { ok: false; code?: string; error: string }> {
+  try {
+    const token = await params.user.getIdToken(Boolean(params.forceTokenRefresh));
+    const res = await fetch(resolveVaultEndpoint('/api/admin/password-vault/reveal'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+      body: JSON.stringify({ studentId: params.studentId }),
+    });
+    const data = await parseJsonSafe<{
+      password?: string;
+      updatedAt?: string;
+      code?: string;
+      error?: string;
+    }>(res);
+    if (!res.ok || !data?.password) {
+      return {
+        ok: false,
+        code: data?.code,
+        error: data?.error || 'Password not available for this student.',
+      };
+    }
+    return {
+      ok: true,
+      password: data.password,
+      updatedAt: data.updatedAt,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to reach the password vault backend.',
+    };
+  }
+}
+
+export async function clearStudentPasswordVaultEntry(params: {
+  user: User;
+  studentId: string;
+}): Promise<void> {
+  try {
+    const token = await params.user.getIdToken();
+    await fetch(resolveVaultEndpoint('/api/student/password-vault/clear'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+      body: JSON.stringify({ studentId: params.studentId }),
+    });
+  } catch {
+    // Non-blocking: student password update in Firebase Auth has already succeeded
+  }
+}
+
+export function isGoogleOwnerAccount(user: User): boolean {
+  return user.providerData.some((p) => p.providerId === 'google.com');
+}
+
+export async function reauthenticateOwnerWithGoogle(user: User): Promise<void> {
+  await reauthenticateWithPopup(user, googleProvider);
+}
+
+export async function reauthenticateOwnerWithEmailPassword(
+  user: User,
+  password: string
+): Promise<void> {
+  if (!user.email) {
+    throw new Error('No email address is linked to this owner account.');
+  }
+  const cred = EmailAuthProvider.credential(user.email, password);
+  await reauthenticateWithCredential(user, cred);
+}

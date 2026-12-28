@@ -1,14 +1,26 @@
 import {
+  Check,
+  Copy,
   Eye,
   EyeOff,
   Image as ImageIcon,
   KeyRound,
+  Lock,
   Search,
   ShieldCheck,
   User,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Modal } from '../Modal';
 import { SubmissionFileThumb } from '../SubmissionFileLink';
+import { useAuth } from '../../context/AuthContext';
+import {
+  isGoogleOwnerAccount,
+  reauthenticateOwnerWithEmailPassword,
+  reauthenticateOwnerWithGoogle,
+  revealStudentPasswordFromVault,
+} from '../../lib/passwordVault';
+import { logStaffActivity } from '../../lib/staffService';
 import type { Student } from '../../lib/types';
 import {
   cleanCnicDigits,
@@ -18,28 +30,56 @@ import {
 
 interface AllRegisteredStudentsSectionProps {
   students: Student[];
+  isOwner: boolean;
   canRevealCnic: boolean;
   canResetPassword: boolean;
+  vaultConfigured: boolean;
+  vaultStudentIds: string[];
+  vaultUnavailableReason?: string;
   onViewProfile: (student: Student) => void;
   onViewFullPicture: (student: Student) => void;
   onResetPassword: (student: Student) => void;
+  onToast: (msg: string) => void;
 }
 
 export function AllRegisteredStudentsSection({
   students,
+  isOwner,
   canRevealCnic,
   canResetPassword,
+  vaultConfigured,
+  vaultStudentIds,
+  vaultUnavailableReason,
   onViewProfile,
   onViewFullPicture,
   onResetPassword,
+  onToast,
 }: AllRegisteredStudentsSectionProps) {
+  const { user, auditActor } = useAuth();
   const [search, setSearch] = useState('');
   const [revealedIds, setRevealedIds] = useState<Set<string>>(() => new Set());
 
-  // Always reset revealed CNICs when leaving or reloading the list
+  // Decrypted passwords held strictly in volatile React memory; cleared on Hide or unmount
+  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, string>>({});
+  const [vaultBusyId, setVaultBusyId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Email/password owner re-auth modal state (used if owner signed in with password instead of Google)
+  const [pendingVaultAction, setPendingVaultAction] = useState<{
+    student: Student;
+    mode: 'show' | 'copy';
+  } | null>(null);
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [reauthError, setReauthError] = useState('');
+  const [reauthBusy, setReauthBusy] = useState(false);
+
+  const vaultIdSet = useMemo(() => new Set(vaultStudentIds), [vaultStudentIds]);
+
+  // Always reset revealed CNICs & passwords when leaving the section
   useEffect(() => {
     return () => {
       setRevealedIds(new Set());
+      setRevealedPasswords({});
     };
   }, []);
 
@@ -54,6 +94,120 @@ export function AllRegisteredStudentsSection({
       }
       return next;
     });
+  };
+
+  const applyVaultSuccess = async (student: Student, password: string, mode: 'show' | 'copy') => {
+    if (mode === 'show') {
+      setRevealedPasswords((prev) => ({ ...prev, [student.studentId]: password }));
+      await logStaffActivity(auditActor, {
+        action: 'student_password_revealed',
+        targetType: 'students',
+        targetId: student.studentId,
+        details: `Owner revealed vaulted initial password for ${student.fullName} (${student.studentId}).`,
+      });
+    } else {
+      await navigator.clipboard?.writeText(password);
+      setCopiedId(student.studentId);
+      window.setTimeout(() => {
+        setCopiedId((cur) => (cur === student.studentId ? null : cur));
+      }, 2200);
+      await logStaffActivity(auditActor, {
+        action: 'student_password_copied',
+        targetType: 'students',
+        targetId: student.studentId,
+        details: `Owner copied vaulted initial password for ${student.fullName} (${student.studentId}).`,
+      });
+      onToast(`Password copied for ${student.fullName}.`);
+    }
+  };
+
+  const handleVaultAction = async (student: Student, mode: 'show' | 'copy') => {
+    if (!isOwner || !user || !vaultConfigured) return;
+
+    // Fast path for hiding already revealed password
+    if (mode === 'show' && revealedPasswords[student.studentId] !== undefined) {
+      setRevealedPasswords((prev) => {
+        const next = { ...prev };
+        delete next[student.studentId];
+        return next;
+      });
+      return;
+    }
+
+    setVaultBusyId(student.studentId);
+    try {
+      let result = await revealStudentPasswordFromVault({
+        user,
+        studentId: student.studentId,
+      });
+
+      if (!result.ok && result.code === 'REAUTH_REQUIRED') {
+        if (isGoogleOwnerAccount(user)) {
+          try {
+            await reauthenticateOwnerWithGoogle(user);
+            result = await revealStudentPasswordFromVault({
+              user,
+              studentId: student.studentId,
+              forceTokenRefresh: true,
+            });
+          } catch (reauthErr) {
+            const msg = reauthErr instanceof Error ? reauthErr.message : '';
+            onToast(
+              msg.includes('popup-closed-by-user')
+                ? 'Re-authentication was canceled.'
+                : 'Re-authentication is required to view or copy student passwords.'
+            );
+            return;
+          }
+        } else {
+          setPendingVaultAction({ student, mode });
+          setReauthPassword('');
+          setReauthError('');
+          return;
+        }
+      }
+
+      if (!result.ok) {
+        onToast(result.error);
+        return;
+      }
+
+      await applyVaultSuccess(student, result.password, mode);
+    } finally {
+      setVaultBusyId(null);
+    }
+  };
+
+  const handleEmailReauthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!user || !pendingVaultAction || reauthBusy) return;
+    setReauthError('');
+    setReauthBusy(true);
+    try {
+      await reauthenticateOwnerWithEmailPassword(user, reauthPassword);
+      const { student, mode } = pendingVaultAction;
+      const result = await revealStudentPasswordFromVault({
+        user,
+        studentId: student.studentId,
+        forceTokenRefresh: true,
+      });
+      setReauthPassword('');
+      if (!result.ok) {
+        setReauthError(result.error);
+        return;
+      }
+      setPendingVaultAction(null);
+      await applyVaultSuccess(student, result.password, mode);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setReauthError('Incorrect owner admin password.');
+      } else {
+        setReauthError(err instanceof Error ? err.message : 'Re-authentication failed.');
+      }
+    } finally {
+      setReauthBusy(false);
+    }
   };
 
   const counts = useMemo(() => {
@@ -93,7 +247,7 @@ export function AllRegisteredStudentsSection({
             All Registered Students
           </h2>
           <p className="text-sm text-slate-600">
-            Complete directory of enrolled students with private profile pictures, masked CNICs, and authorized admin controls.
+            Complete directory of enrolled students with private profile pictures, masked CNICs, encrypted initial password vault, and authorized admin controls.
           </p>
         </div>
       </div>
@@ -118,9 +272,20 @@ export function AllRegisteredStudentsSection({
       <div className="flex items-start gap-2.5 px-4 py-3 bg-blue-50/70 border border-blue-200 rounded-xl text-xs text-blue-900">
         <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8]" />
         <p>
-          CNIC / B-Form numbers are masked by default for privacy and student pictures are restricted to authorized admins. Password reset actions are logged in the admin activity log without ever storing or displaying original passwords.
+          CNIC / B-Form numbers are masked by default and student pictures are restricted to authorized admins. Only the verified Owner Admin can reveal or copy vaulted initial passwords after re-authentication. Entries are encrypted on the server (AES-256-GCM) and removed automatically if a student changes their password. Existing passwords created before the vault was enabled cannot be retrieved from Firebase and show &ldquo;Password not available&rdquo;.
         </p>
       </div>
+
+      {isOwner && !vaultConfigured && (
+        <div className="flex items-start gap-2.5 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+          <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+          <p>
+            <strong>Encrypted Password Vault Setup Pending:</strong>{' '}
+            {vaultUnavailableReason ||
+              'Set PASSWORD_VAULT_KEY (minimum 32 random characters) in your server environment secrets and restart the server to begin encrypting initial passwords for newly created student accounts.'}
+          </p>
+        </div>
+      )}
 
       {/* Search */}
       <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -160,6 +325,7 @@ export function AllRegisteredStudentsSection({
                   <th className="px-4 py-3 font-medium">WhatsApp</th>
                   <th className="px-4 py-3 font-medium">Enrolled Course</th>
                   <th className="px-4 py-3 font-medium">Registered</th>
+                  <th className="px-4 py-3 font-medium">Initial Password</th>
                   <th className="px-4 py-3 font-medium">Status</th>
                   <th className="px-4 py-3 font-medium text-right">Actions</th>
                 </tr>
@@ -168,6 +334,10 @@ export function AllRegisteredStudentsSection({
                 {filtered.map((s) => {
                   const hasPhoto = isValidStudentPhotoUrl(s.photoUrl);
                   const isRevealed = canRevealCnic && revealedIds.has(s.id);
+                  const hasVaultEntry = isOwner && vaultConfigured && vaultIdSet.has(s.studentId);
+                  const revealedPwd = revealedPasswords[s.studentId];
+                  const isPwdShown = revealedPwd !== undefined;
+                  const isVaultBusy = vaultBusyId === s.studentId;
                   return (
                     <tr key={s.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
@@ -231,6 +401,62 @@ export function AllRegisteredStudentsSection({
                         {s.admissionDate || '—'}
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
+                        {!isOwner ? (
+                          <span className="inline-flex items-center gap-1 text-xs text-slate-400">
+                            <Lock className="w-3 h-3" />
+                            Owner only
+                          </span>
+                        ) : hasVaultEntry ? (
+                          <div className="flex flex-col items-start gap-1.5">
+                            <span className="font-mono text-xs text-[#0B192C] bg-slate-100 border border-slate-200 rounded px-2 py-0.5 select-all">
+                              {isPwdShown ? revealedPwd : '••••••••'}
+                            </span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isVaultBusy}
+                                onClick={() => void handleVaultAction(s, 'show')}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#0B192C] bg-white hover:bg-slate-100 border border-slate-200 rounded disabled:opacity-50"
+                              >
+                                {isPwdShown ? (
+                                  <>
+                                    <EyeOff className="w-3 h-3" />
+                                    Hide Password
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="w-3 h-3" />
+                                    {isVaultBusy ? 'Verifying...' : 'Show Password'}
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isVaultBusy}
+                                onClick={() => void handleVaultAction(s, 'copy')}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-50"
+                              >
+                                {copiedId === s.studentId ? (
+                                  <>
+                                    <Check className="w-3 h-3" />
+                                    Copied
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    Copy Password
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-500 italic">
+                            Password not available
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
                         <span
                           className={`text-xs font-semibold px-2 py-0.5 rounded border ${
                             s.status === 'active'
@@ -281,6 +507,64 @@ export function AllRegisteredStudentsSection({
           </div>
         )}
       </div>
+
+      {/* Email/Password Owner Re-Authentication Modal */}
+      <Modal
+        open={Boolean(pendingVaultAction)}
+        onClose={() => {
+          if (!reauthBusy) {
+            setPendingVaultAction(null);
+            setReauthPassword('');
+            setReauthError('');
+          }
+        }}
+        title="Verify Owner Identity"
+        subtitle="Re-authentication is required before revealing or copying a student password."
+        size="sm"
+      >
+        <form onSubmit={handleEmailReauthSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
+              Owner Admin Password
+            </label>
+            <input
+              type="password"
+              required
+              autoComplete="current-password"
+              value={reauthPassword}
+              onChange={(e) => setReauthPassword(e.target.value)}
+              placeholder="Enter your admin password"
+              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+            />
+          </div>
+          {reauthError && (
+            <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5">
+              {reauthError}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={reauthBusy}
+              onClick={() => {
+                setPendingVaultAction(null);
+                setReauthPassword('');
+                setReauthError('');
+              }}
+              className="px-4 py-2 text-sm border border-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={reauthBusy}
+              className="px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg disabled:opacity-60"
+            >
+              {reauthBusy ? 'Verifying...' : 'Confirm & Continue'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

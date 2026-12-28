@@ -49,10 +49,99 @@ async function getGoogleCerts(forceRefresh = false): Promise<Record<string, stri
   return certs;
 }
 
+const OWNER_ADMIN_EMAIL = (process.env.OWNER_ADMIN_EMAIL || 'g.ishaq2007@gmail.com')
+  .trim()
+  .toLowerCase();
+const VAULT_DIR = path.resolve(__dirname, 'data');
+const VAULT_FILE = path.resolve(VAULT_DIR, 'password-vault.json');
+const VAULT_KEY_RAW = (process.env.PASSWORD_VAULT_KEY || '').trim();
+const REAUTH_MAX_AGE_SECONDS = 300; // 5 minutes
+const STUDENT_ID_RE = /^[a-zA-Z0-9_\-]{3,32}$/;
+
+let cachedVaultKey: Buffer | null = null;
+
+function isVaultConfigured(): boolean {
+  return VAULT_KEY_RAW.length >= 32;
+}
+
+function getVaultKey(): Buffer {
+  if (!isVaultConfigured()) {
+    throw new Error('VAULT_NOT_CONFIGURED');
+  }
+  if (!cachedVaultKey) {
+    cachedVaultKey = crypto.scryptSync(VAULT_KEY_RAW, 'leh-password-vault-v1', 32);
+  }
+  return cachedVaultKey;
+}
+
+interface EncryptedVaultRecord {
+  studentId: string;
+  authUid?: string;
+  email?: string;
+  iv: string;
+  tag: string;
+  ciphertext: string;
+  updatedAt: string;
+  version: 1;
+}
+
+function readVaultMap(): Record<string, EncryptedVaultRecord> {
+  if (!fs.existsSync(VAULT_FILE)) return {};
+  try {
+    const raw = fs.readFileSync(VAULT_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, EncryptedVaultRecord>;
+  } catch {
+    return {};
+  }
+}
+
+function writeVaultMap(records: Record<string, EncryptedVaultRecord>): void {
+  fs.mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
+  const tempPath = path.resolve(VAULT_DIR, `password-vault.${crypto.randomUUID()}.tmp`);
+  if (!tempPath.startsWith(VAULT_DIR + path.sep)) {
+    throw new Error('Invalid vault path.');
+  }
+  fs.writeFileSync(tempPath, JSON.stringify(records, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tempPath, VAULT_FILE);
+}
+
+function encryptVaultPassword(studentId: string, password: string): {
+  iv: string;
+  tag: string;
+  ciphertext: string;
+} {
+  const key = getVaultKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(studentId, 'utf8'));
+  const encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ciphertext: encrypted.toString('base64'),
+  };
+}
+
+function decryptVaultPassword(record: EncryptedVaultRecord): string {
+  const key = getVaultKey();
+  const iv = Buffer.from(record.iv, 'base64');
+  const tag = Buffer.from(record.tag, 'base64');
+  const ciphertext = Buffer.from(record.ciphertext, 'base64');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(record.studentId, 'utf8'));
+  decipher.setAuthTag(tag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decrypted.toString('utf8');
+}
+
 interface VerifiedFirebaseUser {
   uid: string;
   email?: string;
   emailVerified?: boolean;
+  authTime?: number;
 }
 
 function decodeBase64Url(input: string): Buffer {
@@ -71,6 +160,7 @@ async function verifyFirebaseIdToken(token: string): Promise<VerifiedFirebaseUse
     aud?: string;
     exp?: number;
     iat?: number;
+    auth_time?: number;
     sub?: string;
     email?: string;
     email_verified?: boolean;
@@ -113,6 +203,7 @@ async function verifyFirebaseIdToken(token: string): Promise<VerifiedFirebaseUse
     uid: payload.sub,
     email: payload.email,
     emailVerified: Boolean(payload.email_verified),
+    authTime: typeof payload.auth_time === 'number' ? payload.auth_time : undefined,
   };
 }
 
@@ -138,6 +229,39 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
   } catch {
     res.status(401).json({ error: 'Could not verify authentication session.' });
   }
+}
+
+function isVerifiedOwner(user?: VerifiedFirebaseUser): boolean {
+  return Boolean(
+    user &&
+      user.emailVerified === true &&
+      user.email &&
+      user.email.trim().toLowerCase() === OWNER_ADMIN_EMAIL
+  );
+}
+
+function requireOwner(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  requireAuth(req, res, () => {
+    if (!isVerifiedOwner(req.firebaseUser)) {
+      res.status(403).json({ error: 'Only the verified owner admin can access the password vault.' });
+      return;
+    }
+    next();
+  });
+}
+
+function requireFreshReauth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const authTime = req.firebaseUser?.authTime;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof authTime !== 'number' || nowSec - authTime > REAUTH_MAX_AGE_SECONDS) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(403).json({
+      code: 'REAUTH_REQUIRED',
+      error: 'Please re-authenticate to reveal or copy a student password.',
+    });
+    return;
+  }
+  next();
 }
 
 // Strict magic-byte validator so renamed executables cannot be uploaded
@@ -374,6 +498,151 @@ async function createApp() {
       }
     });
     stream.pipe(res);
+  });
+
+  // ---- Encrypted Owner-Only Student Password Vault ----
+  // Returns configuration status & studentIds with saved entries (never returns passwords or ciphertexts)
+  app.get('/api/admin/password-vault/status', requireOwner, (_req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isVaultConfigured()) {
+      res.json({
+        configured: false,
+        studentIds: [],
+        message: 'PASSWORD_VAULT_KEY (minimum 32 characters) is not configured on the server yet.',
+      });
+      return;
+    }
+    const records = readVaultMap();
+    res.json({
+      configured: true,
+      studentIds: Object.keys(records),
+    });
+  });
+
+  // Save initial password when owner admin creates a student account for the first time
+  app.post('/api/admin/password-vault', requireOwner, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isVaultConfigured()) {
+      res.status(503).json({
+        code: 'VAULT_NOT_CONFIGURED',
+        error:
+          'Password vault is not configured on the server yet. Set PASSWORD_VAULT_KEY (minimum 32 random characters) in your server environment secrets and restart the server. Password was not saved to the vault.',
+      });
+      return;
+    }
+    const rawStudentId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rawAuthUid = typeof req.body?.authUid === 'string' ? req.body.authUid.trim().slice(0, 128) : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 160) : '';
+
+    if (!STUDENT_ID_RE.test(rawStudentId)) {
+      res.status(400).json({ error: 'Invalid student ID.' });
+      return;
+    }
+    if (rawPassword.length < 6 || rawPassword.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    try {
+      const records = readVaultMap();
+      if (records[rawStudentId]) {
+        res.status(409).json({
+          code: 'ALREADY_EXISTS',
+          error: 'An initial password entry already exists for this student.',
+        });
+        return;
+      }
+      const encrypted = encryptVaultPassword(rawStudentId, rawPassword);
+      const updatedAt = new Date().toISOString();
+      records[rawStudentId] = {
+        studentId: rawStudentId,
+        ...(rawAuthUid ? { authUid: rawAuthUid } : {}),
+        ...(rawEmail ? { email: rawEmail } : {}),
+        iv: encrypted.iv,
+        tag: encrypted.tag,
+        ciphertext: encrypted.ciphertext,
+        updatedAt,
+        version: 1,
+      };
+      writeVaultMap(records);
+      res.status(201).json({ saved: true, studentId: rawStudentId, updatedAt });
+    } catch {
+      res.status(500).json({ error: 'Could not save encrypted password to the vault.' });
+    }
+  });
+
+  // Reveal decrypted password strictly for verified owner admin after fresh re-authentication
+  app.post(
+    '/api/admin/password-vault/reveal',
+    requireOwner,
+    requireFreshReauth,
+    (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!isVaultConfigured()) {
+        res.status(503).json({
+          code: 'VAULT_NOT_CONFIGURED',
+          error:
+            'Password vault is not configured on the server yet. Set PASSWORD_VAULT_KEY in your server environment secrets.',
+        });
+        return;
+      }
+      const rawStudentId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
+      if (!STUDENT_ID_RE.test(rawStudentId)) {
+        res.status(400).json({ error: 'Invalid student ID.' });
+        return;
+      }
+      const records = readVaultMap();
+      const entry = records[rawStudentId];
+      if (!entry) {
+        res.status(404).json({
+          code: 'NOT_FOUND',
+          error: 'Password not available for this student.',
+        });
+        return;
+      }
+      try {
+        const password = decryptVaultPassword(entry);
+        res.json({ studentId: rawStudentId, password, updatedAt: entry.updatedAt });
+      } catch {
+        res.status(500).json({
+          code: 'DECRYPT_FAILED',
+          error: 'Could not decrypt this vault entry. Verify PASSWORD_VAULT_KEY matches the key used to save it.',
+        });
+      }
+    }
+  );
+
+  // Remove old vault entry when a student changes their password (self-only or owner admin)
+  app.post('/api/student/password-vault/clear', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawStudentId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
+    if (!STUDENT_ID_RE.test(rawStudentId)) {
+      res.status(400).json({ error: 'Invalid student ID.' });
+      return;
+    }
+    const records = readVaultMap();
+    const entry = records[rawStudentId];
+    if (!entry) {
+      res.json({ cleared: false });
+      return;
+    }
+    const user = req.firebaseUser;
+    const callerEmail = (user?.email || '').trim().toLowerCase();
+    const isSelf =
+      Boolean(entry.authUid && user?.uid && entry.authUid === user.uid) ||
+      Boolean(entry.email && callerEmail && entry.email === callerEmail);
+    if (!isVerifiedOwner(user) && !isSelf) {
+      res.status(403).json({ error: 'Not authorized to modify this vault entry.' });
+      return;
+    }
+    try {
+      delete records[rawStudentId];
+      writeVaultMap(records);
+      res.json({ cleared: true });
+    } catch {
+      res.status(500).json({ error: 'Could not clear the old vault entry.' });
+    }
   });
 
   // Always return valid JSON for unmatched /api/* endpoints (never empty body or HTML)

@@ -57,6 +57,7 @@ import {
   uploadToFirebaseStorage,
 } from '../lib/firebase';
 import { loadInstituteSettings, submitManualPaymentProof } from '../lib/firestoreService';
+import { clearStudentPasswordVaultEntry } from '../lib/passwordVault';
 import {
   uploadPaymentProofToFirestore,
   uploadSubmissionFileToFirestore,
@@ -2110,8 +2111,8 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                     </p>
                     <p className="font-mono text-lg font-semibold tracking-wide">
                       {payMethod === 'jazzcash'
-                        ? settings?.jazzCashNumber || 'Contact Admin'
-                        : settings?.easyPaisaNumber || 'Contact Admin'}
+                        ? settings?.jazzCashNumber || '03702389854'
+                        : settings?.easyPaisaNumber || '03702389854'}
                     </p>
                   </div>
                   <button
@@ -2119,8 +2120,8 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                     onClick={() =>
                       handleCopy(
                         payMethod === 'jazzcash'
-                          ? settings?.jazzCashNumber || ''
-                          : settings?.easyPaisaNumber || '',
+                          ? settings?.jazzCashNumber || '03702389854'
+                          : settings?.easyPaisaNumber || '03702389854',
                         payMethod
                       )
                     }
@@ -2506,6 +2507,7 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
               const cred = EmailAuthProvider.credential(user.email, currentTempPwd);
               await reauthenticateWithCredential(user, cred);
               await updatePassword(user, newPwd);
+              await clearStudentPasswordVaultEntry({ user, studentId: student.studentId });
               await updateDoc(doc(db, 'students', student.id), {
                 mustChangePassword: false,
                 updatedAt: serverTimestamp(),

@@ -94,6 +94,10 @@ import {
   seedStarterCourses,
   updateAdmissionStatus,
 } from '../lib/firestoreService';
+import {
+  fetchPasswordVaultStatus,
+  saveInitialPasswordToVault,
+} from '../lib/passwordVault';
 import { ROLE_META } from '../lib/staffConfig';
 import { logStaffActivity } from '../lib/staffService';
 import type {
@@ -196,6 +200,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const [admissions, setAdmissions] = useState<AdmissionApplication[]>([]);
   const [convertingAdmissionId, setConvertingAdmissionId] = useState<string | null>(null);
   const [convertingAdmissionPhotoUrl, setConvertingAdmissionPhotoUrl] = useState('');
+  const [vaultConfigured, setVaultConfigured] = useState(false);
+  const [vaultStudentIds, setVaultStudentIds] = useState<string[]>([]);
+  const [vaultUnavailableReason, setVaultUnavailableReason] = useState<string | undefined>(undefined);
 
   // Student search, filter & lifecycle modals
   const [studentSearch, setStudentSearch] = useState('');
@@ -467,6 +474,23 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     void loadAll();
   }, [loadAll]);
 
+  const loadVaultStatus = useCallback(async () => {
+    if (!isOwner || !user) {
+      setVaultConfigured(false);
+      setVaultStudentIds([]);
+      setVaultUnavailableReason(undefined);
+      return;
+    }
+    const status = await fetchPasswordVaultStatus(user);
+    setVaultConfigured(status.configured);
+    setVaultStudentIds(status.studentIds);
+    setVaultUnavailableReason(status.unavailableReason);
+  }, [isOwner, user]);
+
+  useEffect(() => {
+    void loadVaultStatus();
+  }, [loadVaultStatus]);
+
   // Sync attendance draft when date or records change
   useEffect(() => {
     const draft: Record<string, AttendanceStatus> = {};
@@ -619,6 +643,22 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           const cred = await createUserWithEmailAndPassword(secondaryAuth, email, newSt.initialPassword);
           authUid = cred.user.uid;
           await secondarySignOut(secondaryAuth);
+          if (isOwner && user) {
+            const vaultResult = await saveInitialPasswordToVault({
+              user,
+              studentId: newId,
+              authUid,
+              email,
+              password: newSt.initialPassword,
+            });
+            if (vaultResult.ok) {
+              setVaultConfigured(true);
+              setVaultStudentIds((prev) => (prev.includes(newId) ? prev : [...prev, newId]));
+              authNote += ' Initial password saved to encrypted owner vault.';
+            } else {
+              authNote += ` (Vault note: ${vaultResult.error})`;
+            }
+          }
         } catch (authErr) {
           const code = (authErr as { code?: string })?.code || '';
           if (code === 'auth/operation-not-allowed') {
@@ -2084,11 +2124,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {section === 'all-registered-students' && canSeeStudents && (
                 <AllRegisteredStudentsSection
                   students={students}
+                  isOwner={isOwner}
                   canRevealCnic={isOwner || canEditStudents}
                   canResetPassword={isOwner || canEditStudents}
+                  vaultConfigured={vaultConfigured}
+                  vaultStudentIds={vaultStudentIds}
+                  vaultUnavailableReason={vaultUnavailableReason}
                   onViewProfile={(s) => setViewingStudent(s)}
                   onViewFullPicture={(s) => setFullPhotoStudent(s)}
                   onResetPassword={(s) => setResetPasswordStudent(s)}
+                  onToast={showToast}
                 />
               )}
 
