@@ -29,6 +29,7 @@ import {
   UserPlus,
   UserX,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import { createUserWithEmailAndPassword, signOut as secondarySignOut } from 'firebase/auth';
@@ -75,6 +76,7 @@ import {
 import { AdmissionsSection } from '../components/admin/AdmissionsSection';
 import { AllRegisteredStudentsSection } from '../components/admin/AllRegisteredStudentsSection';
 import { ConfirmActionModal } from '../components/admin/ConfirmActionModal';
+import { DemoClassesSection } from '../components/admin/DemoClassesSection';
 import { StaffManagementSection } from '../components/admin/StaffManagementSection';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -146,6 +148,7 @@ type AdminSection =
   | 'all-registered-students'
   | 'add-student'
   | 'courses'
+  | 'demo-classes'
   | 'batches'
   | 'attendance'
   | 'assignments'
@@ -164,6 +167,7 @@ const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDas
   { id: 'all-registered-students', label: 'All Registered Students', icon: UserCheck },
   { id: 'add-student', label: 'Add Student', icon: UserPlus },
   { id: 'courses', label: 'Courses', icon: BookOpen },
+  { id: 'demo-classes', label: 'Demo Classes', icon: Video },
   { id: 'batches', label: 'Batches', icon: Layers },
   { id: 'attendance', label: 'Attendance', icon: CalendarCheck },
   { id: 'assignments', label: 'Assignments', icon: BookOpen },
@@ -341,6 +345,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         case 'add-student':
           return canAddStudents;
         case 'courses':
+        case 'demo-classes':
           return canManageBatches;
         case 'attendance':
           return canSeeAttendance;
@@ -2528,6 +2533,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                     </div>
                   )}
                 </div>
+              )}
+
+              {/* 4b. FREE DEMO CLASSES */}
+              {section === 'demo-classes' && canManageBatches && (
+                <DemoClassesSection auditActor={auditActor} showToast={showToast} />
               )}
 
               {/* 5. BATCHES */}

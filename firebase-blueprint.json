@@ -537,6 +537,51 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["admissionId", "cnicDigits", "courseId", "mimeType", "size", "dataUrl", "createdAt"]
+    },
+    "DemoClass": {
+      "title": "DemoClass",
+      "description": "Free demo class published or drafted by admin. No payment or fee fields exist.",
+      "type": "object",
+      "properties": {
+        "courseName": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 800 },
+        "imageUrl": { "type": "string", "maxLength": 300 },
+        "demoDate": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "startTime": { "type": "string", "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "endTime": { "type": "string", "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "status": { "type": "string", "enum": ["published", "unpublished"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["courseName", "description", "demoDate", "startTime", "endTime", "status", "createdAt", "updatedAt"]
+    },
+    "DemoClassImage": {
+      "title": "DemoClassImage",
+      "description": "Course image uploaded for a demo class, stored in Firestore so it persists across static and server environments.",
+      "type": "object",
+      "properties": {
+        "demoClassId": { "type": "string", "maxLength": 128 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["demoClassId", "mimeType", "size", "dataUrl", "createdAt", "updatedAt"]
+    },
+    "DemoRegistration": {
+      "title": "DemoRegistration",
+      "description": "Public registration for a published free demo class, keyed deterministically by demoClassId_whatsappDigits.",
+      "type": "object",
+      "properties": {
+        "demoClassId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseName": { "type": "string", "maxLength": 120 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "whatsappNumber": { "type": "string", "maxLength": 24 },
+        "whatsappDigits": { "type": "string", "maxLength": 15, "pattern": "^[0-9]{7,15}$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["demoClassId", "courseName", "studentName", "whatsappNumber", "whatsappDigits", "createdAt"]
     }
   },
   "firestore": {
@@ -561,6 +606,9 @@
     "/notifications/{notificationId}": { "schema": "Notification", "description": "Student notifications" },
     "/notificationReads/{readId}": { "schema": "NotificationRead", "description": "Per-student read receipts for broadcast notifications" },
     "/passwordResetRequests/{requestId}": { "schema": "PasswordResetRequest", "description": "Password reset requests" },
-    "/contactMessages/{messageId}": { "schema": "ContactMessage", "description": "Homepage contact messages" }
+    "/contactMessages/{messageId}": { "schema": "ContactMessage", "description": "Homepage contact messages" },
+    "/demoClasses/{demoClassId}": { "schema": "DemoClass", "description": "Free demo classes catalog managed by admin" },
+    "/demoClassImages/{demoClassId}": { "schema": "DemoClassImage", "description": "Uploaded cover images paired with free demo classes" },
+    "/demoRegistrations/{registrationId}": { "schema": "DemoRegistration", "description": "Visitor registrations for published free demo classes" }
   }
 }

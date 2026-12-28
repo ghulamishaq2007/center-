@@ -2,9 +2,11 @@ import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firest
 import { db } from './firebase';
 import {
   ADMISSION_PHOTO_SCHEME,
+  DEMO_IMAGE_SCHEME,
   PAYMENT_FILE_SCHEME,
   SUBMISSION_FILE_SCHEME,
   getAdmissionPhotoId,
+  getDemoImageId,
   getPaymentFileId,
   getSubmissionFileId,
 } from './utils';
@@ -347,16 +349,53 @@ export function cacheAdmissionPhotoBlobUrl(admissionId: string, dataUrl: string)
   blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
 }
 
+export async function prepareDemoImagePayload(file: File): Promise<{
+  mimeType: 'image/jpeg' | 'image/png';
+  size: number;
+  dataUrl: string;
+}> {
+  if (!file || file.size === 0) {
+    throw new Error('Please select a valid course image.');
+  }
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  const typeLower = (file.type || '').toLowerCase();
+  const isAllowed =
+    ['jpg', 'jpeg', 'png'].includes(ext) ||
+    ['image/jpeg', 'image/jpg', 'image/png'].includes(typeLower);
+  if (!isAllowed) {
+    throw new Error('Only JPG, JPEG, and PNG images are allowed for Course Image.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Course Image must be 5 MB or smaller.');
+  }
+  const prepared = await prepareImageDataUrl(file);
+  return {
+    mimeType: prepared.mimeType,
+    size: file.size,
+    dataUrl: prepared.dataUrl,
+  };
+}
+
+export function cacheDemoImageBlobUrl(demoClassId: string, dataUrl: string): void {
+  const cacheKey = `demo:${demoClassId}`;
+  const prev = blobUrlCache.get(cacheKey);
+  if (prev) URL.revokeObjectURL(prev);
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+}
+
 export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string> {
   const isPayment = fileUrl.startsWith(PAYMENT_FILE_SCHEME);
   const isSubmission = fileUrl.startsWith(SUBMISSION_FILE_SCHEME);
   const isAdmissionPhoto = fileUrl.startsWith(ADMISSION_PHOTO_SCHEME);
-  if (!isPayment && !isSubmission && !isAdmissionPhoto) return fileUrl;
+  const isDemoImage = fileUrl.startsWith(DEMO_IMAGE_SCHEME);
+  if (!isPayment && !isSubmission && !isAdmissionPhoto && !isDemoImage) return fileUrl;
 
   const docId = isPayment
     ? getPaymentFileId(fileUrl)
     : isAdmissionPhoto
     ? getAdmissionPhotoId(fileUrl)
+    : isDemoImage
+    ? getDemoImageId(fileUrl)
     : getSubmissionFileId(fileUrl);
   if (!docId) {
     throw new Error('Invalid stored file reference.');
@@ -365,6 +404,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? `payment:${docId}`
     : isAdmissionPhoto
     ? `admission:${docId}`
+    : isDemoImage
+    ? `demo:${docId}`
     : docId;
   const existing = blobUrlCache.get(cacheKey);
   if (existing) return existing;
@@ -373,6 +414,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? 'paymentProofFiles'
     : isAdmissionPhoto
     ? 'admissionPhotos'
+    : isDemoImage
+    ? 'demoClassImages'
     : 'submissionFiles';
   let snap;
   try {
@@ -386,6 +429,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
           ? 'Permission denied while accessing this payment screenshot. Verify your account has permission to view payment proofs.'
           : isAdmissionPhoto
           ? 'Permission denied while accessing this student picture.'
+          : isDemoImage
+          ? 'Unable to display this demo class image.'
           : 'Permission denied while accessing this submission file.'
       );
     }
@@ -394,6 +439,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
         ? 'Unable to load the payment screenshot from the database. Please try again.'
         : isAdmissionPhoto
         ? 'Unable to load the student picture from the database. Please try again.'
+        : isDemoImage
+        ? 'Unable to load the demo class image from the database.'
         : 'Unable to load the submission file from the database. Please try again.'
     );
   }
@@ -403,6 +450,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
         ? 'Payment screenshot file is missing from the database for this record.'
         : isAdmissionPhoto
         ? 'Student picture could not be found in the database.'
+        : isDemoImage
+        ? 'Demo class image could not be found.'
         : 'Submission file is missing from the database for this record.'
     );
   }

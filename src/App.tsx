@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import type { AppRoute } from './lib/types';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { AdminLoginPage } from './pages/AdminLoginPage';
+import { DemoClassesPage } from './pages/DemoClassesPage';
 import { HomePage } from './pages/HomePage';
 import { StudentDashboard } from './pages/StudentDashboard';
 import { StudentLoginPage } from './pages/StudentLoginPage';
@@ -11,6 +12,8 @@ import { StudentLoginPage } from './pages/StudentLoginPage';
 function routeFromHash(): AppRoute {
   const hash = window.location.hash.replace(/^#\/?/, '').trim();
   switch (hash) {
+    case 'demo-classes':
+      return 'demo-classes';
     case 'student-login':
       return 'student-login';
     case 'admin-login':
@@ -73,6 +76,8 @@ function AppRouter() {
   }
 
   switch (route) {
+    case 'demo-classes':
+      return <DemoClassesPage onNavigate={navigate} />;
     case 'student-login':
       return <StudentLoginPage onNavigate={navigate} />;
     case 'admin-login':

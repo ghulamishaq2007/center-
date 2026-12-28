@@ -4,22 +4,30 @@ import { resolveSubmissionBlobUrl } from '../lib/submissionFiles';
 import {
   buildUploadDownloadUrl,
   isAdmissionPhotoRef,
+  isDemoImageRef,
   isPaymentFileRef,
   isSubmissionFileRef,
+  isValidDemoImageUrl,
   isValidPaymentFileUrl,
   isValidStudentPhotoUrl,
   isValidSubmissionFileUrl,
 } from '../lib/utils';
 
 function isFirestoreFileRef(url: string | undefined): boolean {
-  return isSubmissionFileRef(url) || isPaymentFileRef(url) || isAdmissionPhotoRef(url);
+  return (
+    isSubmissionFileRef(url) ||
+    isPaymentFileRef(url) ||
+    isAdmissionPhotoRef(url) ||
+    isDemoImageRef(url)
+  );
 }
 
 function isAnyValidFileUrl(url: string | undefined): boolean {
   return (
     isValidSubmissionFileUrl(url) ||
     isValidPaymentFileUrl(url) ||
-    isValidStudentPhotoUrl(url)
+    isValidStudentPhotoUrl(url) ||
+    isValidDemoImageUrl(url)
   );
 }
 

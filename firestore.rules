@@ -622,6 +622,55 @@ service cloud.firestore {
         && d.createdAt is timestamp;
     }
 
+    function isSafeDemoImageUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-demo-image://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
+    function isValidDemoClass(d) {
+      return d.keys().hasAll(['courseName', 'description', 'demoDate', 'startTime', 'endTime', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['courseName', 'description', 'imageUrl', 'demoDate', 'startTime', 'endTime', 'status', 'createdAt', 'updatedAt'])
+        && isStr(d.courseName, 2, 120)
+        && isStr(d.description, 5, 800)
+        && (!('imageUrl' in d) || isSafeDemoImageUrl(d.imageUrl, 300))
+        && isStr(d.demoDate, 10, 10) && d.demoDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && isStr(d.startTime, 5, 5) && d.startTime.matches('^[0-9]{2}:[0-9]{2}$')
+        && isStr(d.endTime, 5, 5) && d.endTime.matches('^[0-9]{2}:[0-9]{2}$')
+        && d.status in ['published', 'unpublished']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidDemoClassImage(d) {
+      return d.keys().hasAll(['demoClassId', 'mimeType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['demoClassId', 'mimeType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && isValidId(d.demoClassId)
+        && d.mimeType in ['image/jpeg', 'image/png']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,'
+        )
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidDemoRegistration(d) {
+      return d.keys().hasAll(['demoClassId', 'courseName', 'studentName', 'whatsappNumber', 'whatsappDigits', 'createdAt'])
+        && d.keys().hasOnly(['demoClassId', 'courseName', 'studentName', 'whatsappNumber', 'whatsappDigits', 'createdAt'])
+        && isValidId(d.demoClassId)
+        && isStr(d.courseName, 2, 120)
+        && isStr(d.studentName, 2, 120)
+        && isStr(d.whatsappNumber, 7, 24)
+        && isStr(d.whatsappDigits, 7, 15) && d.whatsappDigits.matches('^[0-9]{7,15}$')
+        && d.createdAt is timestamp;
+    }
+
     // ---------- Collection Rules ----------
 
     // 1. Legacy Admins registry (Owner-only management)
@@ -1150,6 +1199,62 @@ service cloud.firestore {
           && (!exists(/databases/$(database)/documents/admissions/$(admissionId)) || get(/databases/$(database)/documents/admissions/$(admissionId)).data.convertedStudentId == '')
         )
       );
+    }
+
+    // 17. Free Demo Classes (published classes publicly readable; unpublished & writes strictly manageBatches admins)
+    match /demoClasses/{demoClassId} {
+      allow get: if isValidId(demoClassId) && (existing().status == 'published' || hasPerm('manageBatches'));
+      allow list: if resource.data.status == 'published' || hasPerm('manageBatches');
+      allow create: if isValidId(demoClassId)
+        && hasPerm('manageBatches')
+        && isValidDemoClass(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(demoClassId)
+        && hasPerm('manageBatches')
+        && isValidDemoClass(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(demoClassId) && hasPerm('manageBatches');
+    }
+
+    // 17b. Uploaded images for Free Demo Classes (public get only for published classes)
+    match /demoClassImages/{demoClassId} {
+      allow get: if isValidId(demoClassId) && (
+        hasPerm('manageBatches') ||
+        (
+          exists(/databases/$(database)/documents/demoClasses/$(demoClassId)) &&
+          get(/databases/$(database)/documents/demoClasses/$(demoClassId)).data.status == 'published'
+        )
+      );
+      allow list: if false;
+      allow create: if isValidId(demoClassId)
+        && hasPerm('manageBatches')
+        && isValidDemoClassImage(incoming())
+        && incoming().demoClassId == demoClassId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(demoClassId)
+        && hasPerm('manageBatches')
+        && isValidDemoClassImage(incoming())
+        && incoming().demoClassId == demoClassId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(demoClassId) && hasPerm('manageBatches');
+    }
+
+    // 18. Free Demo Class Registrations (public create for published demo classes; PII read strictly restricted to admins)
+    match /demoRegistrations/{registrationId} {
+      allow get, list: if hasPerm('manageBatches') || hasPerm('viewStudents');
+      allow create: if isValidId(registrationId)
+        && isValidDemoRegistration(incoming())
+        && registrationId == incoming().demoClassId + '_' + incoming().whatsappDigits
+        && !exists(/databases/$(database)/documents/demoRegistrations/$(registrationId))
+        && exists(/databases/$(database)/documents/demoClasses/$(incoming().demoClassId))
+        && get(/databases/$(database)/documents/demoClasses/$(incoming().demoClassId)).data.status == 'published'
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(registrationId) && hasPerm('manageBatches');
     }
   }
 }

@@ -18,6 +18,9 @@ import type {
   AdmissionApplication,
   AdmissionStatus,
   Course,
+  DemoClass,
+  DemoClassStatus,
+  DemoRegistration,
   FeeRecord,
   InstituteSettings,
   Payment,
@@ -25,11 +28,17 @@ import type {
   PublicInfo,
   Student,
 } from './types';
-import { cacheAdmissionPhotoBlobUrl, prepareAdmissionPhotoPayload } from './submissionFiles';
+import {
+  cacheAdmissionPhotoBlobUrl,
+  cacheDemoImageBlobUrl,
+  prepareAdmissionPhotoPayload,
+  prepareDemoImagePayload,
+} from './submissionFiles';
 import {
   ADMISSION_PHOTO_SCHEME,
   CAMPUS_IMAGE,
   COURSE_IMAGES,
+  DEMO_IMAGE_SCHEME,
   INSTITUTE_MOTTO,
   INSTITUTE_NAME,
   buildDueDate,
@@ -37,6 +46,7 @@ import {
   formatCnic,
   formatMonthLabel,
   generateDocId,
+  isValidHttpOrUploadUrl,
   normalizeTxKey,
 } from './utils';
 
@@ -824,5 +834,270 @@ export async function updateStudentFeeRecord(params: {
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `feeRecords/${params.feeId}`);
+  }
+}
+
+/* ==================== FREE DEMO CLASSES ==================== */
+
+function sortDemoClasses(list: DemoClass[]): DemoClass[] {
+  return [...list].sort((a, b) => {
+    const dateCmp = (a.demoDate || '').localeCompare(b.demoDate || '');
+    if (dateCmp !== 0) return dateCmp;
+    return (a.startTime || '').localeCompare(b.startTime || '');
+  });
+}
+
+function getCreatedAtMillis(item: { createdAt?: unknown }): number {
+  const ts = item.createdAt;
+  if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  if (ts && typeof ts === 'object' && 'seconds' in ts && typeof (ts as { seconds: number }).seconds === 'number') {
+    return (ts as { seconds: number }).seconds * 1000;
+  }
+  return 0;
+}
+
+export function subscribePublicDemoClasses(
+  onList: (items: DemoClass[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'demoClasses'), where('status', '==', 'published'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DemoClass, 'id'>) }));
+      onList(sortDemoClasses(items));
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function subscribeAdminDemoClasses(
+  onList: (items: DemoClass[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'demoClasses'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DemoClass, 'id'>) }));
+      onList(sortDemoClasses(items));
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function subscribeDemoRegistrations(
+  onList: (items: DemoRegistration[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'demoRegistrations'), limit(500));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<DemoRegistration, 'id'>) }))
+        .sort((a, b) => getCreatedAtMillis(b) - getCreatedAtMillis(a));
+      onList(items);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function saveDemoClassDoc(params: {
+  editingId?: string;
+  courseName: string;
+  description: string;
+  demoDate: string;
+  startTime: string;
+  endTime: string;
+  status: DemoClassStatus;
+  imageUrl?: string;
+  imageFile?: File | null;
+}): Promise<string> {
+  const courseName = params.courseName.trim().slice(0, 120);
+  const description = params.description.trim().slice(0, 800);
+  const demoDate = params.demoDate.trim();
+  const startTime = params.startTime.trim();
+  const endTime = params.endTime.trim();
+
+  if (courseName.length < 2) throw new Error('Course Name must be at least 2 characters.');
+  if (description.length < 5) throw new Error('Course Description must be at least 5 characters.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(demoDate)) throw new Error('Please choose a valid Demo Date.');
+  if (!/^\d{2}:\d{2}$/.test(startTime)) throw new Error('Please choose a valid Demo Start Time.');
+  if (!/^\d{2}:\d{2}$/.test(endTime)) throw new Error('Please choose a valid Demo End Time.');
+  if (endTime <= startTime) throw new Error('Demo End Time must be later than Demo Start Time.');
+
+  const demoId = params.editingId || generateDocId('demo');
+  let finalImageUrl = (params.imageUrl || '').trim();
+  let preparedImage: { mimeType: 'image/jpeg' | 'image/png'; size: number; dataUrl: string } | null = null;
+
+  if (params.imageFile) {
+    preparedImage = await prepareDemoImagePayload(params.imageFile);
+    finalImageUrl = `${DEMO_IMAGE_SCHEME}${demoId}`;
+  } else if (
+    finalImageUrl &&
+    !isValidHttpOrUploadUrl(finalImageUrl) &&
+    !finalImageUrl.startsWith(DEMO_IMAGE_SCHEME)
+  ) {
+    throw new Error('Course Image URL must start with https:// or be an uploaded JPG/PNG image.');
+  }
+
+  if (!finalImageUrl) {
+    finalImageUrl = COURSE_IMAGES.design;
+  }
+
+  try {
+    const batch = writeBatch(db);
+    const demoRef = doc(db, 'demoClasses', demoId);
+    const payload = {
+      courseName,
+      description,
+      imageUrl: finalImageUrl.slice(0, 300),
+      demoDate,
+      startTime,
+      endTime,
+      status: params.status,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (params.editingId) {
+      batch.update(demoRef, payload);
+    } else {
+      batch.set(demoRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    if (preparedImage) {
+      const imgRef = doc(db, 'demoClassImages', demoId);
+      // Use set without merge on create or replace so updated image replaces cleanly;
+      // check existing image doc only when editing so createdAt stays immutable on update.
+      if (params.editingId) {
+        const existingImg = await getDoc(imgRef);
+        if (existingImg.exists()) {
+          batch.update(imgRef, {
+            demoClassId: demoId,
+            mimeType: preparedImage.mimeType,
+            size: preparedImage.size,
+            dataUrl: preparedImage.dataUrl,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(imgRef, {
+            demoClassId: demoId,
+            mimeType: preparedImage.mimeType,
+            size: preparedImage.size,
+            dataUrl: preparedImage.dataUrl,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        batch.set(imgRef, {
+          demoClassId: demoId,
+          mimeType: preparedImage.mimeType,
+          size: preparedImage.size,
+          dataUrl: preparedImage.dataUrl,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+
+    if (preparedImage) {
+      cacheDemoImageBlobUrl(demoId, preparedImage.dataUrl);
+    }
+    return demoId;
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      params.editingId ? OperationType.UPDATE : OperationType.CREATE,
+      `demoClasses/${demoId}`
+    );
+  }
+}
+
+export async function setDemoClassStatus(demoClassId: string, status: DemoClassStatus): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'demoClasses', demoClassId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `demoClasses/${demoClassId}`);
+  }
+}
+
+export async function deleteDemoClassDoc(demoClassId: string, registrationIds: string[] = []): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'demoClasses', demoClassId));
+    try {
+      await deleteDoc(doc(db, 'demoClassImages', demoClassId));
+    } catch {
+      // Ignore if no uploaded image document existed
+    }
+    for (const regId of registrationIds) {
+      try {
+        await deleteDoc(doc(db, 'demoRegistrations', regId));
+      } catch {
+        // Best-effort cleanup of linked registrations
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `demoClasses/${demoClassId}`);
+  }
+}
+
+export async function registerForDemoClass(params: {
+  demoClassId: string;
+  courseName: string;
+  studentName: string;
+  whatsappNumber: string;
+}): Promise<{ id: string; alreadyRegistered: boolean }> {
+  const studentName = params.studentName.trim().slice(0, 120);
+  const whatsappNumber = params.whatsappNumber.trim().slice(0, 24);
+  const whatsappDigits = whatsappNumber.replace(/\D/g, '').slice(0, 15);
+
+  if (studentName.length < 2) {
+    throw new Error('Please enter your full name (at least 2 characters).');
+  }
+  if (whatsappDigits.length < 7 || whatsappDigits.length > 15) {
+    throw new Error('Please enter a valid WhatsApp number (7 to 15 digits).');
+  }
+
+  const registrationId = `${params.demoClassId}_${whatsappDigits}`;
+  try {
+    await setDoc(doc(db, 'demoRegistrations', registrationId), {
+      demoClassId: params.demoClassId,
+      courseName: params.courseName.trim().slice(0, 120),
+      studentName,
+      whatsappNumber,
+      whatsappDigits,
+      createdAt: serverTimestamp(),
+    });
+    return { id: registrationId, alreadyRegistered: false };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const message = err instanceof Error ? err.message.toLowerCase() : '';
+    if (code === 'permission-denied' || message.includes('permission')) {
+      // Duplicate deterministic ID hits !exists(...) in rules on public create
+      throw new Error(
+        'This WhatsApp number may already be registered for this demo class, or this demo class is no longer published.'
+      );
+    }
+    throw new Error('Unable to complete registration right now. Please try again in a moment.');
+  }
+}
+
+export async function deleteDemoRegistrationDoc(registrationId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'demoRegistrations', registrationId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `demoRegistrations/${registrationId}`);
   }
 }

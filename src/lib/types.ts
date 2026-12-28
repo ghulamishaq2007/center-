@@ -323,4 +323,29 @@ export interface AdmissionApplication {
   updatedAt?: unknown;
 }
 
-export type AppRoute = 'home' | 'student-login' | 'admin-login' | 'student-dashboard' | 'admin-dashboard';
+export type DemoClassStatus = 'published' | 'unpublished';
+
+export interface DemoClass {
+  id: string;
+  courseName: string;
+  description: string;
+  imageUrl?: string;
+  demoDate: string;
+  startTime: string;
+  endTime: string;
+  status: DemoClassStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface DemoRegistration {
+  id: string;
+  demoClassId: string;
+  courseName: string;
+  studentName: string;
+  whatsappNumber: string;
+  whatsappDigits: string;
+  createdAt?: unknown;
+}
+
+export type AppRoute = 'home' | 'demo-classes' | 'student-login' | 'admin-login' | 'student-dashboard' | 'admin-dashboard';

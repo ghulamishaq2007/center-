@@ -137,7 +137,7 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
             </button>
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
+          {/* Zone 3: Primary Actions */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -145,6 +145,13 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
               className="hidden sm:inline-flex items-center px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               Student Login
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('demo-classes')}
+              className="hidden sm:inline-flex items-center px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              Demo Classes
             </button>
             <button
               type="button"
@@ -189,6 +196,16 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
               type="button"
               onClick={() => {
                 setMobileMenuOpen(false);
+                onNavigate('demo-classes');
+              }}
+              className="w-full py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg"
+            >
+              Demo Classes
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
                 onNavigate('admin-login');
               }}
               className="w-full py-2.5 text-sm font-medium text-[#0B192C] border border-slate-200 rounded-lg hover:bg-slate-50"
@@ -225,6 +242,14 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
                   className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   Student Login
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('demo-classes')}
+                  className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  Demo Classes
                   <ArrowRight className="w-4 h-4" />
                 </button>
                 <a

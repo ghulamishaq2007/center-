@@ -286,6 +286,54 @@ export function isValidStudentPhotoUrl(url: string | undefined): url is string {
   return isValidHttpOrUploadUrl(url) || isAdmissionPhotoRef(url);
 }
 
+export const DEMO_IMAGE_SCHEME = 'firestore-demo-image://';
+
+export function isDemoImageRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(DEMO_IMAGE_SCHEME));
+}
+
+export function getDemoImageId(url: string | undefined): string {
+  if (!url || !url.startsWith(DEMO_IMAGE_SCHEME)) return '';
+  return url.slice(DEMO_IMAGE_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
+export function isValidDemoImageUrl(url: string | undefined): url is string {
+  return isValidHttpOrUploadUrl(url) || isDemoImageRef(url);
+}
+
+export function formatDemoDate(dateStr: string): string {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr || '—';
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  return dt.toLocaleDateString('en-PK', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+export function formatDemoTime(timeStr: string): string {
+  if (!timeStr || !/^\d{2}:\d{2}$/.test(timeStr)) return timeStr || '—';
+  const [hStr, mStr] = timeStr.split(':');
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return timeStr;
+  }
+  const period = h >= 12 ? 'PM' : 'AM';
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+export function formatDemoTimeRange(startTime: string, endTime: string): string {
+  if (!startTime && !endTime) return '—';
+  if (!endTime) return formatDemoTime(startTime);
+  if (!startTime) return formatDemoTime(endTime);
+  return `${formatDemoTime(startTime)} – ${formatDemoTime(endTime)}`;
+}
+
 export function getSubmissionStatusMeta(status: string): {
   label: string;
   bg: string;
