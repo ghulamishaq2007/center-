@@ -11,6 +11,11 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Modal } from '../Modal';
+import {
+  SubmissionFileActionLink,
+  SubmissionFileThumb,
+  SubmissionFileViewer,
+} from '../SubmissionFileLink';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import {
   deleteAdmissionDoc,
@@ -19,7 +24,7 @@ import {
 } from '../../lib/firestoreService';
 import { logStaffActivity, type AuditActor } from '../../lib/staffService';
 import type { AdmissionApplication, AdmissionStatus, Course } from '../../lib/types';
-import { formatPKR } from '../../lib/utils';
+import { formatPKR, isValidStudentPhotoUrl } from '../../lib/utils';
 
 const STATUS_META: Record<AdmissionStatus, { label: string; className: string }> = {
   pending: {
@@ -96,6 +101,9 @@ export function AdmissionsSection({
   // Delete confirmation modal state
   const [deleteTarget, setDeleteTarget] = useState<AdmissionApplication | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Full-size photo preview modal state
+  const [fullPhotoApp, setFullPhotoApp] = useState<AdmissionApplication | null>(null);
 
   const counts = useMemo(() => {
     return {
@@ -318,8 +326,30 @@ export function AdmissionsSection({
                   return (
                     <tr key={app.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
-                        <p className="font-semibold text-[#0B192C]">{app.fullName}</p>
-                        <p className="text-xs text-slate-500">S/D of {app.fatherName}</p>
+                        <div className="flex items-center gap-3">
+                          {isValidStudentPhotoUrl(app.photoUrl) ? (
+                            <button
+                              type="button"
+                              onClick={() => setFullPhotoApp(app)}
+                              title="View full-size picture"
+                              className="w-10 h-10 rounded-full overflow-hidden border border-slate-200 bg-slate-100 shrink-0 hover:ring-2 hover:ring-blue-300"
+                            >
+                              <SubmissionFileThumb
+                                fileUrl={app.photoUrl}
+                                alt={app.fullName}
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                          ) : (
+                            <div className="w-10 h-10 rounded-full bg-[#0B192C] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                              {app.fullName.slice(0, 1).toUpperCase()}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#0B192C]">{app.fullName}</p>
+                            <p className="text-xs text-slate-500">S/D of {app.fatherName}</p>
+                          </div>
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <p className="text-slate-800 font-medium">{app.courseName}</p>
@@ -478,11 +508,55 @@ export function AdmissionsSection({
                 </div>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl p-4">
-                <div>
-                  <p className="text-xs text-slate-500">Student Full Name</p>
-                  <p className="font-semibold text-[#0B192C]">{selected.fullName}</p>
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                  {isValidStudentPhotoUrl(selected.photoUrl) ? (
+                    <button
+                      type="button"
+                      onClick={() => setFullPhotoApp(selected)}
+                      className="w-24 h-24 rounded-xl overflow-hidden border border-slate-300 bg-white shrink-0 hover:ring-2 hover:ring-[#1D4ED8]/40"
+                      title="Click to view full-size picture"
+                    >
+                      <SubmissionFileThumb
+                        fileUrl={selected.photoUrl}
+                        alt={selected.fullName}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  ) : (
+                    <div className="w-24 h-24 rounded-xl bg-slate-200 text-slate-600 text-xl font-bold flex items-center justify-center shrink-0">
+                      {selected.fullName.slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Student Picture
+                    </p>
+                    {isValidStudentPhotoUrl(selected.photoUrl) ? (
+                      <>
+                        <p className="text-xs text-slate-600">Uploaded with admission application</p>
+                        <button
+                          type="button"
+                          onClick={() => setFullPhotoApp(selected)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white hover:bg-blue-50 border border-blue-200 rounded-lg"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          View Full Size
+                        </button>
+                      </>
+                    ) : (
+                      <p className="text-xs text-slate-500">
+                        No picture attached (submitted before photo upload was added).
+                      </p>
+                    )}
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl p-4">
+                  <div>
+                    <p className="text-xs text-slate-500">Student Full Name</p>
+                    <p className="font-semibold text-[#0B192C]">{selected.fullName}</p>
+                  </div>
                 <div>
                   <p className="text-xs text-slate-500">Father Name</p>
                   <p className="font-medium text-[#0B192C]">{selected.fatherName}</p>
@@ -538,6 +612,7 @@ export function AdmissionsSection({
                     </span>
                   </div>
                 )}
+                </div>
               </div>
             )}
 
@@ -708,6 +783,43 @@ export function AdmissionsSection({
         busy={deleteBusy}
         onConfirm={handleConfirmDelete}
       />
+
+      {/* Full-Size Admission Picture Modal */}
+      <Modal
+        open={Boolean(fullPhotoApp)}
+        onClose={() => setFullPhotoApp(null)}
+        title="Student Picture"
+        subtitle={fullPhotoApp ? `${fullPhotoApp.fullName} · ${fullPhotoApp.courseName}` : undefined}
+        size="md"
+      >
+        {fullPhotoApp && isValidStudentPhotoUrl(fullPhotoApp.photoUrl) && (
+          <div className="space-y-4">
+            <SubmissionFileViewer
+              fileUrl={fullPhotoApp.photoUrl}
+              fileName={`${fullPhotoApp.fullName}.jpg`}
+              isImage={true}
+              isPdf={false}
+              alt={fullPhotoApp.fullName}
+              imageClassName="max-h-[70vh] w-auto rounded-lg object-contain mx-auto"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <SubmissionFileActionLink
+                fileUrl={fullPhotoApp.photoUrl}
+                fileName={`${fullPhotoApp.fullName.replace(/[^a-zA-Z0-9_\-]/g, '_')}.jpg`}
+                mode="view"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-lg"
+              />
+              <button
+                type="button"
+                onClick={() => setFullPhotoApp(null)}
+                className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

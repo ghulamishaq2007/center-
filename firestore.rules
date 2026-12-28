@@ -203,6 +203,31 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
+    function isSafeStudentPhotoUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-admission-photo://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
+    function isValidAdmissionPhoto(d) {
+      return d.keys().hasAll(['admissionId', 'cnicDigits', 'courseId', 'mimeType', 'size', 'dataUrl', 'createdAt'])
+        && d.keys().hasOnly(['admissionId', 'cnicDigits', 'courseId', 'mimeType', 'size', 'dataUrl', 'createdAt'])
+        && isValidId(d.admissionId)
+        && isStr(d.cnicDigits, 13, 13) && d.cnicDigits.matches('^[0-9]{13}$')
+        && isValidId(d.courseId)
+        && d.mimeType in ['image/jpeg', 'image/png']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,'
+        )
+        && d.createdAt is timestamp;
+    }
+
     function isValidAdmission(d) {
       return d.keys().hasAll([
           'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
@@ -211,7 +236,7 @@ service cloud.firestore {
         ])
         && d.keys().hasOnly([
           'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
-          'courseId', 'courseName', 'courseFee', 'education', 'address',
+          'courseId', 'courseName', 'courseFee', 'education', 'address', 'photoUrl',
           'status', 'adminNote', 'convertedStudentId', 'createdAt', 'updatedAt'
         ])
         && isStr(d.fullName, 2, 120)
@@ -224,6 +249,7 @@ service cloud.firestore {
         && isNum(d.courseFee, 0, 500000)
         && isStr(d.education, 2, 120)
         && isOptStr(d, 'address', 300)
+        && (!('photoUrl' in d) || isSafeStudentPhotoUrl(d.photoUrl, 300))
         && d.status in ['pending', 'contacted', 'approved', 'rejected', 'archived']
         && isOptStr(d, 'adminNote', 500)
         && isOptStr(d, 'convertedStudentId', 32)
@@ -243,6 +269,7 @@ service cloud.firestore {
           'loginEmail', 'phone', 'courseId', 'courseName', 'batchId', 'batchName',
           'classTiming', 'admissionDate', 'monthlyFee', 'discount', 'scholarshipNote',
           'netMonthlyFee', 'photoUrl', 'status', 'deactivatedReason', 'deactivatedAt',
+          'mustChangePassword', 'passwordResetAt', 'passwordResetBy',
           'createdAt', 'updatedAt'
         ])
         && isValidId(d.studentId) && d.studentId.size() <= 32
@@ -263,10 +290,13 @@ service cloud.firestore {
         && isNum(d.discount, 0, 500000)
         && isOptStr(d, 'scholarshipNote', 200)
         && isNum(d.netMonthlyFee, 0, 500000)
-        && (!( 'photoUrl' in d ) || isSafeUrl(d.photoUrl, 300))
+        && (!( 'photoUrl' in d ) || isSafeStudentPhotoUrl(d.photoUrl, 300))
         && d.status in ['active', 'inactive']
         && isOptStr(d, 'deactivatedReason', 240)
         && (!('deactivatedAt' in d) || d.deactivatedAt is timestamp || d.deactivatedAt == null)
+        && isOptBool(d, 'mustChangePassword')
+        && (!('passwordResetAt' in d) || d.passwordResetAt is timestamp || d.passwordResetAt == null)
+        && isOptStr(d, 'passwordResetBy', 128)
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -498,11 +528,26 @@ service cloud.firestore {
 
     function isValidPasswordReset(d) {
       return d.keys().hasAll(['cnic', 'status', 'createdAt'])
-        && d.keys().hasOnly(['cnic', 'phone', 'note', 'status', 'createdAt'])
+        && d.keys().hasOnly([
+          'cnic', 'phone', 'note', 'status',
+          'studentId', 'studentName', 'adminNote',
+          'resolvedAt', 'resolvedBy', 'resolvedByName',
+          'resetActionAt', 'resetActionBy', 'resetActionByName',
+          'createdAt'
+        ])
         && isStr(d.cnic, 13, 20) && d.cnic.matches('^[0-9\\-]{13,15}$')
         && isOptStr(d, 'phone', 24)
         && isOptStr(d, 'note', 300)
         && d.status in ['pending', 'resolved']
+        && isOptStr(d, 'studentId', 32)
+        && isOptStr(d, 'studentName', 120)
+        && isOptStr(d, 'adminNote', 300)
+        && (!('resolvedAt' in d) || d.resolvedAt is timestamp || d.resolvedAt == null)
+        && isOptStr(d, 'resolvedBy', 128)
+        && isOptStr(d, 'resolvedByName', 120)
+        && (!('resetActionAt' in d) || d.resetActionAt is timestamp || d.resetActionAt == null)
+        && isOptStr(d, 'resetActionBy', 128)
+        && isOptStr(d, 'resetActionByName', 120)
         && d.createdAt is timestamp;
     }
 
@@ -706,6 +751,16 @@ service cloud.firestore {
             && existing().loginEmail == request.auth.token.email
             && incoming().authUid == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly(['authUid', 'updatedAt'])
+          ) ||
+          // Active owning student clearing mandatory password change flag after updating Firebase Auth password
+          (
+            isSignedIn()
+            && existing().status == 'active'
+            && existing().authUid == request.auth.uid
+            && ('mustChangePassword' in existing())
+            && existing().mustChangePassword == true
+            && incoming().mustChangePassword == false
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword', 'updatedAt'])
           )
         );
       allow delete: if isValidId(studentId) && isOwner();
@@ -783,7 +838,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['fileUrl', 'fileName', 'fileType', 'submissionDate', 'submissionTime', 'notes', 'status', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(submissionId) && isOwner();
+      allow delete: if isValidId(submissionId) && hasPerm('manageAssignments');
     }
 
     // 9b. Fallback assignment submission files (used when static hosting like Netlify has no /api/uploads server)
@@ -820,7 +875,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'updatedAt']);
-      allow delete: if isValidId(submissionId) && isOwner();
+      allow delete: if isValidId(submissionId) && hasPerm('manageAssignments');
     }
 
     // 10. Monthly fee records
@@ -986,15 +1041,31 @@ service cloud.firestore {
       allow delete: if isValidId(readId) && isOwner();
     }
 
-    // 14. Password reset requests (Owner or sendNotifications staff)
+    // 14. Password reset requests (Owner, sendNotifications, or editStudents staff)
     match /passwordResetRequests/{requestId} {
-      allow get, list: if hasPerm('sendNotifications');
+      allow get, list: if hasPerm('sendNotifications') || hasPerm('editStudents');
       allow create: if isValidId(requestId) && isValidPasswordReset(incoming())
         && incoming().status == 'pending'
+        && !('resolvedAt' in incoming())
+        && !('resolvedBy' in incoming())
+        && !('resolvedByName' in incoming())
+        && !('resetActionAt' in incoming())
+        && !('resetActionBy' in incoming())
+        && !('resetActionByName' in incoming())
+        && !('studentId' in incoming())
+        && !('studentName' in incoming())
+        && !('adminNote' in incoming())
         && incoming().createdAt == request.time;
-      allow update: if isValidId(requestId) && hasPerm('sendNotifications') && isValidPasswordReset(incoming())
+      allow update: if isValidId(requestId)
+        && (hasPerm('sendNotifications') || hasPerm('editStudents'))
+        && isValidPasswordReset(incoming())
+        && incoming().cnic == existing().cnic
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'studentId', 'studentName', 'adminNote',
+          'resolvedAt', 'resolvedBy', 'resolvedByName',
+          'resetActionAt', 'resetActionBy', 'resetActionByName'
+        ]);
       allow delete: if isValidId(requestId) && isOwner();
     }
 
@@ -1041,6 +1112,42 @@ service cloud.firestore {
         (
           hasPerm('editStudents')
           && (!('convertedStudentId' in existing()) || existing().convertedStudentId == '')
+        )
+      );
+    }
+
+    // 16b. Student admission pictures (public atomic create paired with admissions doc; private read to admins/enrolled student)
+    match /admissionPhotos/{admissionId} {
+      allow get: if isValidId(admissionId) && (
+        hasPerm('viewStudents') ||
+        hasPerm('addStudents') ||
+        (
+          isSignedIn()
+          && exists(/databases/$(database)/documents/admissions/$(admissionId))
+          && get(/databases/$(database)/documents/admissions/$(admissionId)).data.convertedStudentId != ''
+          && isActiveStudentById(get(/databases/$(database)/documents/admissions/$(admissionId)).data.convertedStudentId)
+        )
+      );
+      allow list: if false;
+      allow create: if isValidId(admissionId)
+        && isValidAdmissionPhoto(incoming())
+        && incoming().admissionId == admissionId
+        && admissionId == incoming().cnicDigits + '_' + incoming().courseId
+        && !exists(/databases/$(database)/documents/admissionPhotos/$(admissionId))
+        && existsAfter(/databases/$(database)/documents/admissions/$(admissionId))
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
+        && (
+          !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
+          get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
+        );
+      allow update: if false;
+      allow delete: if isValidId(admissionId) && (
+        isOwner() ||
+        (
+          hasPerm('editStudents')
+          && (!exists(/databases/$(database)/documents/admissions/$(admissionId)) || get(/databases/$(database)/documents/admissions/$(admissionId)).data.convertedStudentId == '')
         )
       );
     }

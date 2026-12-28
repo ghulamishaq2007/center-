@@ -3,18 +3,24 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { resolveSubmissionBlobUrl } from '../lib/submissionFiles';
 import {
   buildUploadDownloadUrl,
+  isAdmissionPhotoRef,
   isPaymentFileRef,
   isSubmissionFileRef,
   isValidPaymentFileUrl,
+  isValidStudentPhotoUrl,
   isValidSubmissionFileUrl,
 } from '../lib/utils';
 
 function isFirestoreFileRef(url: string | undefined): boolean {
-  return isSubmissionFileRef(url) || isPaymentFileRef(url);
+  return isSubmissionFileRef(url) || isPaymentFileRef(url) || isAdmissionPhotoRef(url);
 }
 
 function isAnyValidFileUrl(url: string | undefined): boolean {
-  return isValidSubmissionFileUrl(url) || isValidPaymentFileUrl(url);
+  return (
+    isValidSubmissionFileUrl(url) ||
+    isValidPaymentFileUrl(url) ||
+    isValidStudentPhotoUrl(url)
+  );
 }
 
 export function useResolvedSubmissionUrl(fileUrl: string | undefined): {
@@ -121,6 +127,7 @@ export function SubmissionFileThumb({
     <img
       src={resolvedUrl}
       alt={alt}
+      referrerPolicy="no-referrer"
       className={className}
       onError={() => setImgError(true)}
     />
@@ -197,6 +204,7 @@ export function SubmissionFileViewer({
         <img
           src={resolvedUrl}
           alt={alt}
+          referrerPolicy="no-referrer"
           className={imageClassName || 'max-h-[520px] w-auto rounded-lg object-contain'}
           onError={() => setImgError(true)}
         />

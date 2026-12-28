@@ -88,6 +88,9 @@ export interface Student {
   status: 'active' | 'inactive';
   deactivatedReason?: string;
   deactivatedAt?: unknown;
+  mustChangePassword?: boolean;
+  passwordResetAt?: unknown;
+  passwordResetBy?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -228,6 +231,15 @@ export interface PasswordResetRequest {
   phone?: string;
   note?: string;
   status: 'pending' | 'resolved';
+  studentId?: string;
+  studentName?: string;
+  adminNote?: string;
+  resolvedAt?: unknown;
+  resolvedBy?: string;
+  resolvedByName?: string;
+  resetActionAt?: unknown;
+  resetActionBy?: string;
+  resetActionByName?: string;
   createdAt?: unknown;
 }
 
@@ -303,6 +315,7 @@ export interface AdmissionApplication {
   courseFee: number;
   education: string;
   address?: string;
+  photoUrl?: string;
   status: AdmissionStatus;
   adminNote?: string;
   convertedStudentId?: string;

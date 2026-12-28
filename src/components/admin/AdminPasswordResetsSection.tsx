@@ -1,0 +1,631 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Search,
+  UserCheck,
+} from 'lucide-react';
+import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { useMemo, useState, type FormEvent } from 'react';
+import { Modal } from '../Modal';
+import { auth, db } from '../../lib/firebase';
+import { logStaffActivity, type AuditActor } from '../../lib/staffService';
+import type { PasswordResetRequest, Student } from '../../lib/types';
+import { cleanCnicDigits, formatTimestamp, maskCnic } from '../../lib/utils';
+
+export function AdminResetPasswordModal({
+  open,
+  onClose,
+  student,
+  resetRequest,
+  adminUid,
+  actor,
+  onCompleted,
+  onToast,
+}: {
+  open: boolean;
+  onClose: () => void;
+  student: Student | null;
+  resetRequest?: PasswordResetRequest | null;
+  adminUid: string;
+  actor?: AuditActor | null;
+  onCompleted: () => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [mode, setMode] = useState<'generate' | 'custom'>('custom');
+  const [customPassword, setCustomPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPasswords, setShowPasswords] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [tempPassword, setTempPassword] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const handleClose = () => {
+    setError('');
+    setTempPassword('');
+    setCustomPassword('');
+    setConfirmPassword('');
+    setShowPasswords(false);
+    setCopied(false);
+    setMode('custom');
+    onClose();
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!student || busy) return;
+    setError('');
+    setTempPassword('');
+
+    if (mode === 'custom') {
+      if (customPassword.trim().length < 8) {
+        setError('Temporary password must be at least 8 characters long.');
+        return;
+      }
+      if (customPassword.trim() !== confirmPassword.trim()) {
+        setError('New password and confirm password do not match.');
+        return;
+      }
+    }
+
+    const user = auth.currentUser;
+    if (!user) {
+      setError('Please sign in again before performing a password reset.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const token = await user.getIdToken();
+      const rawBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+      const endpoint = rawBase
+        ? `${rawBase}/api/admin/students/reset-password`
+        : '/api/admin/students/reset-password';
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          studentId: student.studentId,
+          authUid: student.authUid,
+          cnicDigits: student.cnicDigits,
+          mode,
+          customPassword: mode === 'custom' ? customPassword.trim() : undefined,
+          requestId: resetRequest?.id,
+        }),
+      });
+
+      const rawText = await response.text();
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      let payload: { temporaryPassword?: string; error?: string } | null = null;
+      if (rawText.trim() && contentType.includes('application/json')) {
+        try {
+          payload = JSON.parse(rawText) as { temporaryPassword?: string; error?: string };
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!response.ok) {
+        if (response.status === 404 || response.status === 501 || contentType.includes('text/html')) {
+          setError(
+            'Trusted server-side password reset is not enabled yet because Firebase Admin SDK setup is pending project ownership confirmation. No password was changed and no plaintext password was saved.'
+          );
+          return;
+        }
+        setError(payload?.error || `Password reset failed (HTTP ${response.status}).`);
+        return;
+      }
+
+      if (!payload?.temporaryPassword) {
+        setError('Server did not confirm the password reset. No changes were applied.');
+        return;
+      }
+
+      setTempPassword(payload.temporaryPassword);
+      setCustomPassword('');
+      setConfirmPassword('');
+
+      if (resetRequest) {
+        await updateDoc(doc(db, 'passwordResetRequests', resetRequest.id), {
+          status: 'resolved',
+          studentId: student.studentId,
+          studentName: student.fullName,
+          resetActionAt: serverTimestamp(),
+          resetActionBy: adminUid,
+          resetActionByName: actor?.name || actor?.email || 'Admin',
+          resolvedAt: serverTimestamp(),
+          resolvedBy: adminUid,
+          resolvedByName: actor?.name || actor?.email || 'Admin',
+        });
+      }
+
+      await logStaffActivity(actor, {
+        action: 'student_password_reset',
+        targetType: 'students',
+        targetId: student.studentId,
+        details: `Reset Firebase Auth password for ${student.fullName} (${student.studentId}); student must change password on next login.`,
+      });
+
+      onToast(`Temporary password issued for ${student.fullName}.`);
+      await onCompleted();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach the trusted password reset backend.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleClose}
+      title="Reset Student Password"
+      subtitle={student ? `${student.fullName} (${student.studentId})` : ''}
+      size="md"
+    >
+      {student && (
+        <div className="space-y-4 text-sm">
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 space-y-1">
+            <p>
+              <strong className="text-[#0B192C]">CNIC / B-Form:</strong>{' '}
+              <span className="font-mono">{maskCnic(student.cnic)}</span>
+            </p>
+            <p>
+              <strong className="text-[#0B192C]">Registered Mobile:</strong>{' '}
+              <span className="font-mono">{student.phone}</span>
+            </p>
+            <p className="text-slate-500 pt-1">
+              Passwords are updated directly in Firebase Authentication through a trusted server endpoint. Original and temporary passwords are never stored in Firestore.
+            </p>
+          </div>
+
+          {!tempPassword ? (
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('custom');
+                    setError('');
+                  }}
+                  className={`px-3 py-2.5 text-xs font-semibold rounded-lg border text-left transition-colors ${
+                    mode === 'custom'
+                      ? 'bg-blue-50 border-[#1D4ED8] text-[#1D4ED8]'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  Set Temporary Password
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('generate');
+                    setError('');
+                  }}
+                  className={`px-3 py-2.5 text-xs font-semibold rounded-lg border text-left transition-colors ${
+                    mode === 'generate'
+                      ? 'bg-blue-50 border-[#1D4ED8] text-[#1D4ED8]'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  Auto-Generate Password
+                </button>
+              </div>
+
+              {mode === 'custom' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
+                      New Temporary Password (min 8 characters)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPasswords ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={customPassword}
+                        onChange={(e) => setCustomPassword(e.target.value)}
+                        placeholder="Enter temporary password"
+                        autoComplete="new-password"
+                        className="w-full pl-3.5 pr-10 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPasswords((prev) => !prev)}
+                        aria-label={showPasswords ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+                      >
+                        {showPasswords ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
+                      Confirm Password
+                    </label>
+                    <input
+                      type={showPasswords ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter temporary password"
+                      autoComplete="new-password"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-start gap-2.5 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                <span>
+                  After saving, existing student sessions will be invalidated and the student will be required to change this temporary password immediately after their next login.
+                </span>
+              </div>
+
+              {error && (
+                <div className="p-3 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg leading-relaxed">
+                  {error}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  {busy ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
+                <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
+                  <CheckCircle2 className="w-4 h-4" />
+                  Password Reset Successful
+                </div>
+                <p className="text-xs text-emerald-800">
+                  Share this one-time temporary password securely with the student. It will not be shown again once you close this dialog.
+                </p>
+                <div className="flex items-center justify-between gap-2 bg-white border border-emerald-200 rounded-lg px-3 py-2">
+                  <span className="font-mono text-sm font-bold text-[#0B192C] select-all">
+                    {tempPassword}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(tempPassword);
+                      setCopied(true);
+                    }}
+                    className="px-2.5 py-1 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 rounded"
+                  >
+                    {copied ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="px-5 py-2 text-sm font-semibold text-white bg-[#0B192C] hover:bg-slate-800 rounded-lg"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+export function AdminPasswordResetsSection({
+  resetRequests,
+  students,
+  adminUid,
+  actor,
+  canResetPassword,
+  onViewStudent,
+  onRefresh,
+  onToast,
+}: {
+  resetRequests: PasswordResetRequest[];
+  students: Student[];
+  adminUid: string;
+  actor?: AuditActor | null;
+  canResetPassword: boolean;
+  onViewStudent: (s: Student) => void;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string) => void;
+}) {
+  const [filter, setFilter] = useState<'pending' | 'resolved' | 'all'>('pending');
+  const [search, setSearch] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [resetTarget, setResetTarget] = useState<{
+    student: Student;
+    request: PasswordResetRequest;
+  } | null>(null);
+
+  const studentByCnic = useMemo(() => {
+    const map = new Map<string, Student>();
+    students.forEach((s) => {
+      if (s.cnicDigits) map.set(s.cnicDigits, s);
+      map.set(cleanCnicDigits(s.cnic), s);
+    });
+    return map;
+  }, [students]);
+
+  const enriched = useMemo(() => {
+    return [...resetRequests]
+      .sort((a, b) => {
+        const ta =
+          a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
+            ? (a.createdAt as { toMillis: () => number }).toMillis()
+            : 0;
+        const tb =
+          b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
+            ? (b.createdAt as { toMillis: () => number }).toMillis()
+            : 0;
+        return tb - ta;
+      })
+      .map((r) => {
+        const digits = cleanCnicDigits(r.cnic);
+        const matchedStudent =
+          (r.studentId && students.find((s) => s.studentId === r.studentId)) ||
+          studentByCnic.get(digits) ||
+          null;
+        return { request: r, student: matchedStudent };
+      });
+  }, [resetRequests, studentByCnic, students]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return enriched.filter(({ request: r, student: s }) => {
+      if (filter !== 'all' && r.status !== filter) return false;
+      if (!q) return true;
+      const name = (s?.fullName || r.studentName || '').toLowerCase();
+      const phone = (r.phone || s?.phone || '').toLowerCase();
+      const sid = (s?.studentId || r.studentId || '').toLowerCase();
+      return name.includes(q) || phone.includes(q) || sid.includes(q) || r.cnic.includes(q);
+    });
+  }, [enriched, filter, search]);
+
+  const pendingCount = resetRequests.filter((r) => r.status === 'pending').length;
+
+  const handleMarkResolved = async (r: PasswordResetRequest, matchedStudent: Student | null) => {
+    setBusyId(r.id);
+    try {
+      await updateDoc(doc(db, 'passwordResetRequests', r.id), {
+        status: 'resolved',
+        resolvedAt: serverTimestamp(),
+        resolvedBy: adminUid,
+        resolvedByName: actor?.name || actor?.email || 'Admin',
+        ...(matchedStudent
+          ? {
+              studentId: matchedStudent.studentId,
+              studentName: matchedStudent.fullName,
+            }
+          : {}),
+      });
+      await logStaffActivity(actor, {
+        action: 'password_reset_resolved',
+        targetType: 'passwordResetRequests',
+        targetId: r.id,
+        details: `Marked password reset request resolved for ${matchedStudent ? `${matchedStudent.fullName} (${matchedStudent.studentId})` : maskCnic(r.cnic)}.`,
+      });
+      onToast('Password reset request marked as resolved.');
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to update request status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5 animate-fade-up">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-xl font-bold text-[#0B192C]">
+            Password Reset Requests
+          </h2>
+          <p className="text-sm text-slate-600">
+            Review student forgot-password requests ({pendingCount} pending). CNIC numbers are masked for privacy and passwords are never stored in plaintext.
+          </p>
+        </div>
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+          {(['pending', 'resolved', 'all'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setFilter(tab)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                filter === tab
+                  ? 'bg-white text-[#0B192C] shadow-sm'
+                  : 'text-slate-600 hover:text-[#0B192C]'
+              }`}
+            >
+              {tab === 'pending' ? `Pending (${pendingCount})` : tab === 'resolved' ? 'Resolved' : 'All'}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-blue-50/70 border border-blue-200 rounded-xl px-4 py-3 text-xs text-blue-900">
+        <div className="flex items-start gap-2.5">
+          <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8]" />
+          <p>
+            Resetting a student&rsquo;s Firebase Authentication password directly from the Admin Panel requires the trusted server-side Firebase Admin SDK backend. You can still review requests, view matched student profiles, and mark requests resolved here.
+          </p>
+        </div>
+      </div>
+
+      <div className="relative max-w-sm">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search by student name, ID, or mobile..."
+          className="w-full pl-9 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+        />
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        {filtered.length === 0 ? (
+          <p className="p-8 text-sm text-slate-500 text-center">
+            No password reset requests match this view.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 text-left text-xs text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Student Name</th>
+                  <th className="px-4 py-3 font-medium">CNIC / B-Form</th>
+                  <th className="px-4 py-3 font-medium">Registered Mobile</th>
+                  <th className="px-4 py-3 font-medium">Request Date &amp; Time</th>
+                  <th className="px-4 py-3 font-medium">Status &amp; History</th>
+                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map(({ request: r, student: s }) => (
+                  <tr key={r.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3.5">
+                      {s ? (
+                        <div>
+                          <p className="font-semibold text-[#0B192C]">{s.fullName}</p>
+                          <p className="text-xs font-mono text-slate-500">{s.studentId}</p>
+                        </div>
+                      ) : r.studentName ? (
+                        <div>
+                          <p className="font-semibold text-[#0B192C]">{r.studentName}</p>
+                          <p className="text-xs font-mono text-slate-500">{r.studentId || '—'}</p>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-slate-500 italic">
+                          Not matched to loaded student
+                        </span>
+                      )}
+                      {r.note && (
+                        <p className="text-xs text-slate-600 mt-1 max-w-[240px]">{r.note}</p>
+                      )}
+                    </td>
+                    <td className="px-4 py-3.5 font-mono text-xs text-[#0B192C]">
+                      {maskCnic(r.cnic)}
+                    </td>
+                    <td className="px-4 py-3.5 font-mono text-xs text-slate-700">
+                      {r.phone || s?.phone || '—'}
+                    </td>
+                    <td className="px-4 py-3.5 text-xs text-slate-600 whitespace-nowrap">
+                      {formatTimestamp(r.createdAt)}
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 text-xs font-semibold rounded ${
+                          r.status === 'pending'
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-emerald-50 text-emerald-800'
+                        }`}
+                      >
+                        {r.status === 'pending' ? 'Pending' : 'Resolved'}
+                      </span>
+                      {Boolean(r.resetActionAt) && (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Reset: {formatTimestamp(r.resetActionAt)}
+                          {r.resetActionByName ? ` · ${r.resetActionByName}` : ''}
+                        </p>
+                      )}
+                      {Boolean(r.resolvedAt) && (
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Resolved: {formatTimestamp(r.resolvedAt)}
+                          {r.resolvedByName ? ` · ${r.resolvedByName}` : ''}
+                        </p>
+                      )}
+                    </td>
+                    <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        {s && (
+                          <button
+                            type="button"
+                            onClick={() => onViewStudent(s)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0B192C] border border-slate-300 hover:bg-slate-50 rounded-md"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            View Student
+                          </button>
+                        )}
+                        {s && canResetPassword && (
+                          <button
+                            type="button"
+                            onClick={() => setResetTarget({ student: s, request: r })}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            Reset Password
+                          </button>
+                        )}
+                        {r.status === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={busyId === r.id}
+                            onClick={() => void handleMarkResolved(r, s)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md"
+                          >
+                            <UserCheck className="w-3.5 h-3.5" />
+                            {busyId === r.id ? 'Saving...' : 'Mark as Resolved'}
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <AdminResetPasswordModal
+        open={Boolean(resetTarget)}
+        onClose={() => setResetTarget(null)}
+        student={resetTarget?.student || null}
+        resetRequest={resetTarget?.request || null}
+        adminUid={adminUid}
+        actor={actor}
+        onCompleted={onRefresh}
+        onToast={onToast}
+      />
+    </div>
+  );
+}

@@ -127,6 +127,9 @@
         "status": { "type": "string", "enum": ["active", "inactive"] },
         "deactivatedReason": { "type": "string", "maxLength": 240 },
         "deactivatedAt": { "type": "string", "format": "date-time" },
+        "mustChangePassword": { "type": "boolean" },
+        "passwordResetAt": { "type": "string", "format": "date-time" },
+        "passwordResetBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -404,6 +407,15 @@
         "phone": { "type": "string", "maxLength": 24 },
         "note": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["pending", "resolved"] },
+        "studentId": { "type": "string", "maxLength": 32 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "resolvedAt": { "type": "string", "format": "date-time" },
+        "resolvedBy": { "type": "string", "maxLength": 128 },
+        "resolvedByName": { "type": "string", "maxLength": 120 },
+        "resetActionAt": { "type": "string", "format": "date-time" },
+        "resetActionBy": { "type": "string", "maxLength": 128 },
+        "resetActionByName": { "type": "string", "maxLength": 120 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["cnic", "status", "createdAt"]
@@ -489,6 +501,7 @@
         "courseFee": { "type": "number" },
         "education": { "type": "string", "maxLength": 120 },
         "address": { "type": "string", "maxLength": 300 },
+        "photoUrl": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["pending", "contacted", "approved", "rejected", "archived"] },
         "adminNote": { "type": "string", "maxLength": 500 },
         "convertedStudentId": { "type": "string", "maxLength": 32 },
@@ -509,6 +522,21 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AdmissionPhoto": {
+      "title": "AdmissionPhoto",
+      "description": "Student picture uploaded with a course admission application, stored in Firestore while Firebase Storage is not enabled.",
+      "type": "object",
+      "properties": {
+        "admissionId": { "type": "string", "maxLength": 128 },
+        "cnicDigits": { "type": "string", "maxLength": 13, "pattern": "^[0-9]{13}$" },
+        "courseId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["admissionId", "cnicDigits", "courseId", "mimeType", "size", "dataUrl", "createdAt"]
     }
   },
   "firestore": {
@@ -519,6 +547,7 @@
     "/publicInfo/{docId}": { "schema": "PublicInfo", "description": "Public institute metadata for homepage" },
     "/courses/{courseId}": { "schema": "Course", "description": "Institute courses catalog" },
     "/admissions/{admissionId}": { "schema": "AdmissionApplication", "description": "Course admission requests submitted via homepage WhatsApp enrollment form" },
+    "/admissionPhotos/{admissionId}": { "schema": "AdmissionPhoto", "description": "Student pictures paired atomically with course admission applications" },
     "/batches/{batchId}": { "schema": "Batch", "description": "Course batches and class timings" },
     "/students/{studentId}": { "schema": "Student", "description": "Private student profiles with PII" },
     "/attendance/{recordId}": { "schema": "AttendanceRecord", "description": "Daily attendance logs" },

@@ -25,7 +25,9 @@ import type {
   PublicInfo,
   Student,
 } from './types';
+import { cacheAdmissionPhotoBlobUrl, prepareAdmissionPhotoPayload } from './submissionFiles';
 import {
+  ADMISSION_PHOTO_SCHEME,
   CAMPUS_IMAGE,
   COURSE_IMAGES,
   INSTITUTE_MOTTO,
@@ -150,6 +152,7 @@ export async function submitAdmissionApplication(input: {
   course: Course;
   education: string;
   address?: string;
+  photoFile: File;
 }): Promise<{ id: string; application: Omit<AdmissionApplication, 'createdAt' | 'updatedAt'> }> {
   const fullName = input.fullName.trim();
   const fatherName = input.fatherName.trim();
@@ -174,6 +177,12 @@ export async function submitAdmissionApplication(input: {
   if (education.length < 2) {
     throw new Error('Please select or enter your education level.');
   }
+  if (!input.photoFile) {
+    throw new Error('Please upload a student picture (JPG, JPEG, or PNG, max 5 MB).');
+  }
+
+  // Validate and prepare student picture before writing to Firestore
+  const preparedPhoto = await prepareAdmissionPhotoPayload(input.photoFile);
 
   // Re-verify live course status before saving to avoid stale UI state
   const courseRef = doc(db, 'courses', input.course.id);
@@ -188,6 +197,7 @@ export async function submitAdmissionApplication(input: {
 
   const cnicFormatted = formatCnic(cnicDigits);
   const admissionId = `${cnicDigits}_${input.course.id}`;
+  const photoUrl = `${ADMISSION_PHOTO_SCHEME}${admissionId}`;
   const payload = {
     fullName: fullName.slice(0, 120),
     fatherName: fatherName.slice(0, 120),
@@ -199,17 +209,30 @@ export async function submitAdmissionApplication(input: {
     courseFee: Math.max(0, Math.round(Number(liveCourse.defaultFee) || 0)),
     education: education.slice(0, 120),
     address: address.slice(0, 300),
+    photoUrl,
     status: 'pending' as const,
     adminNote: '',
     convertedStudentId: '',
   };
 
   try {
-    await setDoc(doc(db, 'admissions', admissionId), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admissions', admissionId), {
       ...payload,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    batch.set(doc(db, 'admissionPhotos', admissionId), {
+      admissionId,
+      cnicDigits,
+      courseId: input.course.id,
+      mimeType: preparedPhoto.mimeType,
+      size: preparedPhoto.size,
+      dataUrl: preparedPhoto.dataUrl,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    cacheAdmissionPhotoBlobUrl(admissionId, preparedPhoto.dataUrl);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     const msg = err instanceof Error ? err.message : '';
@@ -284,6 +307,11 @@ export async function updateAdmissionDetails(params: {
 export async function deleteAdmissionDoc(admissionId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'admissions', admissionId));
+    try {
+      await deleteDoc(doc(db, 'admissionPhotos', admissionId));
+    } catch {
+      // Older admission applications may not have an associated photo document
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `admissions/${admissionId}`);
   }

@@ -12,6 +12,7 @@ import {
   Eye,
   FileBarChart2,
   FileText,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -33,6 +34,7 @@ import {
 import { createUserWithEmailAndPassword, signOut as secondarySignOut } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDocs,
   limit,
@@ -66,7 +68,12 @@ import {
   PaymentVerificationSection,
   ReportsSection,
 } from '../components/admin/AdminPaymentsAndReports';
+import {
+  AdminPasswordResetsSection,
+  AdminResetPasswordModal,
+} from '../components/admin/AdminPasswordResetsSection';
 import { AdmissionsSection } from '../components/admin/AdmissionsSection';
+import { AllRegisteredStudentsSection } from '../components/admin/AllRegisteredStudentsSection';
 import { ConfirmActionModal } from '../components/admin/ConfirmActionModal';
 import { StaffManagementSection } from '../components/admin/StaffManagementSection';
 import { useAuth } from '../context/AuthContext';
@@ -122,7 +129,9 @@ import {
   getSubmissionStatusMeta,
   isImageFile,
   isPdfFile,
+  isSubmissionFileRef,
   isValidHttpOrUploadUrl,
+  isValidStudentPhotoUrl,
   isValidSubmissionFileUrl,
 } from '../lib/utils';
 
@@ -130,6 +139,7 @@ type AdminSection =
   | 'dashboard'
   | 'admissions'
   | 'students'
+  | 'all-registered-students'
   | 'add-student'
   | 'courses'
   | 'batches'
@@ -138,6 +148,7 @@ type AdminSection =
   | 'fees'
   | 'payments'
   | 'notifications'
+  | 'password-resets'
   | 'reports'
   | 'settings'
   | 'staff';
@@ -146,6 +157,7 @@ const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDas
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'admissions', label: 'Admissions', icon: ClipboardList },
   { id: 'students', label: 'Student Management', icon: Users },
+  { id: 'all-registered-students', label: 'All Registered Students', icon: UserCheck },
   { id: 'add-student', label: 'Add Student', icon: UserPlus },
   { id: 'courses', label: 'Courses', icon: BookOpen },
   { id: 'batches', label: 'Batches', icon: Layers },
@@ -153,6 +165,7 @@ const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDas
   { id: 'assignments', label: 'Assignments', icon: BookOpen },
   { id: 'fees', label: 'Fees Management', icon: CreditCard },
   { id: 'payments', label: 'Payment Verification', icon: ShieldCheck },
+  { id: 'password-resets', label: 'Password Reset Requests', icon: KeyRound },
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'reports', label: 'Reports', icon: FileBarChart2 },
   { id: 'staff', label: 'Staff Management', icon: UserCog },
@@ -182,11 +195,13 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const [contactMessages, setContactMessages] = useState<ContactMessage[]>([]);
   const [admissions, setAdmissions] = useState<AdmissionApplication[]>([]);
   const [convertingAdmissionId, setConvertingAdmissionId] = useState<string | null>(null);
+  const [convertingAdmissionPhotoUrl, setConvertingAdmissionPhotoUrl] = useState('');
 
   // Student search, filter & lifecycle modals
   const [studentSearch, setStudentSearch] = useState('');
   const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [viewingStudent, setViewingStudent] = useState<Student | null>(null);
+  const [fullPhotoStudent, setFullPhotoStudent] = useState<Student | null>(null);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [deactivatingStudent, setDeactivatingStudent] = useState<Student | null>(null);
   const [deactivationReason, setDeactivationReason] = useState('');
@@ -282,6 +297,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const [gradeFeedback, setGradeFeedback] = useState('');
   const [gradeStatus, setGradeStatus] = useState<'graded' | 'under_review' | 'needs_correction'>('graded');
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [deleteSubTarget, setDeleteSubTarget] = useState<Submission | null>(null);
+  const [deleteSubBusy, setDeleteSubBusy] = useState(false);
+  const [resetPasswordStudent, setResetPasswordStudent] = useState<Student | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -311,6 +329,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         case 'admissions':
           return canSeeStudents || canAddStudents;
         case 'students':
+        case 'all-registered-students':
           return canSeeStudents;
         case 'add-student':
           return canAddStudents;
@@ -324,6 +343,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           return can('viewFees') || canManageFees;
         case 'payments':
           return can('viewFees') || canApprovePayments;
+        case 'password-resets':
+          return canSendNotifications || canEditStudents;
         case 'notifications':
           return canSendNotifications;
         case 'reports':
@@ -345,6 +366,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     canManageAssignments,
     canManageFees,
     canApprovePayments,
+    canEditStudents,
     canSendNotifications,
     canAccessReports,
     canAccessSettings,
@@ -387,7 +409,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         canSeeFees ? getDocs(query(collection(db, 'feeRecords'), limit(500))) : Promise.resolve(null),
         canSeeFees ? getDocs(query(collection(db, 'payments'), limit(300))) : Promise.resolve(null),
         canSendNotifications ? getDocs(query(collection(db, 'notifications'), limit(150))) : Promise.resolve(null),
-        canSendNotifications ? getDocs(query(collection(db, 'passwordResetRequests'), limit(100))) : Promise.resolve(null),
+        canSendNotifications || canEditStudents ? getDocs(query(collection(db, 'passwordResetRequests'), limit(100))) : Promise.resolve(null),
         canSendNotifications ? getDocs(query(collection(db, 'contactMessages'), limit(100))) : Promise.resolve(null),
         canSeeStudents || canAddStudents ? getDocs(query(collection(db, 'admissions'), limit(300))) : Promise.resolve(null),
       ]);
@@ -582,7 +604,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
     setAddStBusy(true);
     try {
-      let photoUrl = '';
+      let photoUrl = convertingAdmissionPhotoUrl;
       if (newStPhoto) {
         const uploaded = await uploadFileSecurely(newStPhoto, 'photo');
         photoUrl = uploaded.url;
@@ -679,6 +701,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           console.error('Could not link admission record:', convErr);
         }
         setConvertingAdmissionId(null);
+        setConvertingAdmissionPhotoUrl('');
       }
 
       await logStaffActivity(auditActor, {
@@ -1026,8 +1049,40 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   };
 
+  const handleConfirmDeleteSubmission = async () => {
+    if (!deleteSubTarget) return;
+    const target = deleteSubTarget;
+    setDeleteSubBusy(true);
+    try {
+      await deleteDoc(doc(db, 'submissions', target.id));
+      if (isSubmissionFileRef(target.fileUrl)) {
+        try {
+          await deleteDoc(doc(db, 'submissionFiles', target.id));
+        } catch {
+          // Ignore if fallback file doc is already missing
+        }
+      }
+      await logStaffActivity(auditActor, {
+        action: 'submission_deleted',
+        targetType: 'submissions',
+        targetId: target.id,
+        details: `Deleted submission by ${target.studentName} (${target.studentId}) for "${target.assignmentTitle}".`,
+      });
+      setSubmissions((prev) => prev.filter((item) => item.id !== target.id));
+      if (previewSub?.id === target.id) setPreviewSub(null);
+      if (gradeTarget?.id === target.id) setGradeTarget(null);
+      setDeleteSubTarget(null);
+      showToast(`Submission from ${target.studentName} deleted.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete submission.');
+    } finally {
+      setDeleteSubBusy(false);
+    }
+  };
+
   const handleConvertAdmissionToStudent = (app: AdmissionApplication) => {
     setConvertingAdmissionId(app.id);
+    setConvertingAdmissionPhotoUrl(app.photoUrl || '');
     setNewSt({
       fullName: app.fullName,
       fatherName: app.fatherName,
@@ -1905,15 +1960,21 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                               <tr key={s.id}>
                                 <td className="px-4 py-3">
                                   <div className="flex items-center gap-3">
-                                    {isValidHttpOrUploadUrl(s.photoUrl) ? (
-                                      <img
-                                        src={s.photoUrl}
-                                        alt={s.fullName}
-                                        referrerPolicy="no-referrer"
-                                        className="w-8 h-8 rounded-full object-cover border border-slate-200"
-                                      />
+                                    {isValidStudentPhotoUrl(s.photoUrl) ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setFullPhotoStudent(s)}
+                                        title="View full-size picture"
+                                        className="w-8 h-8 rounded-full overflow-hidden border border-slate-200 bg-slate-100 shrink-0 hover:ring-2 hover:ring-blue-300"
+                                      >
+                                        <SubmissionFileThumb
+                                          fileUrl={s.photoUrl}
+                                          alt={s.fullName}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      </button>
                                     ) : (
-                                      <div className="w-8 h-8 rounded-full bg-[#0B192C] text-white text-xs font-bold flex items-center justify-center">
+                                      <div className="w-8 h-8 rounded-full bg-[#0B192C] text-white text-xs font-bold flex items-center justify-center shrink-0">
                                         {s.fullName.slice(0, 1).toUpperCase()}
                                       </div>
                                     )}
@@ -2019,6 +2080,18 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                 </div>
               )}
 
+              {/* 2a. ALL REGISTERED STUDENTS */}
+              {section === 'all-registered-students' && canSeeStudents && (
+                <AllRegisteredStudentsSection
+                  students={students}
+                  canRevealCnic={isOwner || canEditStudents}
+                  canResetPassword={isOwner || canEditStudents}
+                  onViewProfile={(s) => setViewingStudent(s)}
+                  onViewFullPicture={(s) => setFullPhotoStudent(s)}
+                  onResetPassword={(s) => setResetPasswordStudent(s)}
+                />
+              )}
+
               {/* 2b. ADMISSIONS */}
               {section === 'admissions' && (canSeeStudents || canAddStudents) && (
                 <AdmissionsSection
@@ -2048,7 +2121,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       </span>
                       <button
                         type="button"
-                        onClick={() => setConvertingAdmissionId(null)}
+                        onClick={() => {
+                          setConvertingAdmissionId(null);
+                          setConvertingAdmissionPhotoUrl('');
+                        }}
                         className="text-xs font-semibold text-[#1D4ED8] hover:underline"
                       >
                         Unlink admission
@@ -2197,8 +2273,22 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                         className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
-                    <div className="sm:col-span-2">
-                      <label className="block text-sm font-medium text-[#0B192C] mb-1">Student Photo (JPG/PNG, optional)</label>
+                    <div className="sm:col-span-2 space-y-2">
+                      <label className="block text-sm font-medium text-[#0B192C]">Student Photo (JPG/PNG, optional)</label>
+                      {convertingAdmissionPhotoUrl && !newStPhoto && isValidStudentPhotoUrl(convertingAdmissionPhotoUrl) && (
+                        <div className="flex items-center gap-3 p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+                          <div className="w-12 h-12 rounded-lg overflow-hidden border border-slate-300 bg-white shrink-0">
+                            <SubmissionFileThumb
+                              fileUrl={convertingAdmissionPhotoUrl}
+                              alt="Admission picture"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <span>
+                            The applicant&apos;s uploaded admission picture will be copied automatically unless you choose a replacement below.
+                          </span>
+                        </div>
+                      )}
                       <input
                         type="file"
                         accept="image/jpeg,image/png"
@@ -2875,6 +2965,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                                         >
                                           {sub.status === 'graded' ? 'Update' : 'Review'}
                                         </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setDeleteSubTarget(sub)}
+                                          title="Delete submission"
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                          Delete
+                                        </button>
                                       </div>
                                     </td>
                                   </tr>
@@ -2912,6 +3011,20 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   adminUid={user.uid}
                   canApprovePayments={canApprovePayments}
                   actor={auditActor}
+                  onRefresh={loadAll}
+                  onToast={showToast}
+                />
+              )}
+
+              {/* 9b. PASSWORD RESET REQUESTS */}
+              {section === 'password-resets' && user && (canSendNotifications || canEditStudents) && (
+                <AdminPasswordResetsSection
+                  resetRequests={resetRequests}
+                  students={students}
+                  adminUid={user.uid}
+                  actor={auditActor}
+                  canResetPassword={isOwner || canEditStudents}
+                  onViewStudent={(st) => setViewingStudent(st)}
                   onRefresh={loadAll}
                   onToast={showToast}
                 />
@@ -3228,30 +3341,48 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           return (
             <div className="space-y-5 text-sm">
               <div className="flex items-center gap-4">
-                {isValidHttpOrUploadUrl(viewingStudent.photoUrl) ? (
-                  <img
-                    src={viewingStudent.photoUrl}
-                    alt={viewingStudent.fullName}
-                    referrerPolicy="no-referrer"
-                    className="w-16 h-16 rounded-full object-cover border border-slate-200"
-                  />
+                {isValidStudentPhotoUrl(viewingStudent.photoUrl) ? (
+                  <button
+                    type="button"
+                    onClick={() => setFullPhotoStudent(viewingStudent)}
+                    title="View full-size picture"
+                    className="w-16 h-16 rounded-full overflow-hidden border border-slate-200 bg-slate-100 shrink-0 hover:ring-2 hover:ring-blue-300"
+                  >
+                    <SubmissionFileThumb
+                      fileUrl={viewingStudent.photoUrl}
+                      alt={viewingStudent.fullName}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
                 ) : (
-                  <div className="w-16 h-16 rounded-full bg-[#0B192C] text-white text-xl font-bold flex items-center justify-center">
+                  <div className="w-16 h-16 rounded-full bg-[#0B192C] text-white text-xl font-bold flex items-center justify-center shrink-0">
                     {viewingStudent.fullName.slice(0, 1).toUpperCase()}
                   </div>
                 )}
                 <div>
                   <h3 className="font-display text-lg font-bold text-[#0B192C]">{viewingStudent.fullName}</h3>
                   <p className="text-xs text-slate-500">Father: {viewingStudent.fatherName}</p>
-                  <span
-                    className={`inline-block mt-1.5 text-xs font-semibold px-2 py-0.5 rounded ${
-                      viewingStudent.status === 'active'
-                        ? 'bg-emerald-50 text-emerald-800'
-                        : 'bg-amber-50 text-amber-800'
-                    }`}
-                  >
-                    {viewingStudent.status === 'active' ? 'Active Account' : 'Deactivated'}
-                  </span>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-block text-xs font-semibold px-2 py-0.5 rounded ${
+                        viewingStudent.status === 'active'
+                          ? 'bg-emerald-50 text-emerald-800'
+                          : 'bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {viewingStudent.status === 'active' ? 'Active Account' : 'Deactivated'}
+                    </span>
+                    {isValidStudentPhotoUrl(viewingStudent.photoUrl) && (
+                      <button
+                        type="button"
+                        onClick={() => setFullPhotoStudent(viewingStudent)}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4ED8] hover:underline"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        View Full Size
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -3287,6 +3418,20 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               </div>
 
               <div className="flex flex-wrap justify-end gap-2 pt-1">
+                {(isOwner || canEditStudents) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const st = viewingStudent;
+                      setViewingStudent(null);
+                      setResetPasswordStudent(st);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Reset Password
+                  </button>
+                )}
                 {canEditStudents && (
                   <button
                     type="button"
@@ -3312,6 +3457,19 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           );
         })()}
       </Modal>
+
+      {/* Reset Student Password Modal */}
+      {user && (
+        <AdminResetPasswordModal
+          open={Boolean(resetPasswordStudent)}
+          onClose={() => setResetPasswordStudent(null)}
+          student={resetPasswordStudent}
+          adminUid={user.uid}
+          actor={auditActor}
+          onCompleted={loadAll}
+          onToast={showToast}
+        />
+      )}
 
       {/* Deactivate Student Modal */}
       <Modal
@@ -4023,6 +4181,87 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               </button>
             </div>
           </form>
+        )}
+      </Modal>
+
+      {/* Delete Submission Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteSubTarget)}
+        onClose={() => {
+          if (!deleteSubBusy) setDeleteSubTarget(null);
+        }}
+        title="Delete Submission"
+        subtitle={
+          deleteSubTarget
+            ? `${deleteSubTarget.studentName} (${deleteSubTarget.studentId}) · ${deleteSubTarget.assignmentTitle}`
+            : undefined
+        }
+        size="sm"
+      >
+        {deleteSubTarget && (
+          <div className="space-y-4">
+            <p className="text-sm text-[#0B192C] font-medium">
+              Are you sure you want to delete this submission?
+            </p>
+            <p className="text-xs text-slate-600">
+              This will permanently remove <strong>{deleteSubTarget.studentName}</strong>&apos;s uploaded file ({deleteSubTarget.fileName}). The assignment and other students&apos; submissions will not be affected.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deleteSubBusy}
+                onClick={() => setDeleteSubTarget(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteSubBusy}
+                onClick={() => void handleConfirmDeleteSubmission()}
+                className="px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+              >
+                {deleteSubBusy ? 'Deleting...' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Full-Size Student Picture Modal */}
+      <Modal
+        open={Boolean(fullPhotoStudent)}
+        onClose={() => setFullPhotoStudent(null)}
+        title="Student Picture"
+        subtitle={fullPhotoStudent ? `${fullPhotoStudent.fullName} · ${fullPhotoStudent.studentId}` : undefined}
+        size="md"
+      >
+        {fullPhotoStudent && isValidStudentPhotoUrl(fullPhotoStudent.photoUrl) && (
+          <div className="space-y-4">
+            <SubmissionFileViewer
+              fileUrl={fullPhotoStudent.photoUrl}
+              fileName={`${fullPhotoStudent.fullName}.jpg`}
+              isImage={true}
+              isPdf={false}
+              alt={fullPhotoStudent.fullName}
+              imageClassName="max-h-[70vh] w-auto rounded-lg object-contain mx-auto"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <SubmissionFileActionLink
+                fileUrl={fullPhotoStudent.photoUrl}
+                fileName={`${fullPhotoStudent.fullName.replace(/[^a-zA-Z0-9_\-]/g, '_')}.jpg`}
+                mode="view"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-lg"
+              />
+              <button
+                type="button"
+                onClick={() => setFullPhotoStudent(null)}
+                className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         )}
       </Modal>
     </div>

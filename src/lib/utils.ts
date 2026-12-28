@@ -271,6 +271,21 @@ export function isValidPaymentFileUrl(url: string | undefined): boolean {
   return isValidHttpOrUploadUrl(url) || isPaymentFileRef(url);
 }
 
+export const ADMISSION_PHOTO_SCHEME = 'firestore-admission-photo://';
+
+export function isAdmissionPhotoRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(ADMISSION_PHOTO_SCHEME));
+}
+
+export function getAdmissionPhotoId(url: string | undefined): string {
+  if (!url || !url.startsWith(ADMISSION_PHOTO_SCHEME)) return '';
+  return url.slice(ADMISSION_PHOTO_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
+export function isValidStudentPhotoUrl(url: string | undefined): url is string {
+  return isValidHttpOrUploadUrl(url) || isAdmissionPhotoRef(url);
+}
+
 export function getSubmissionStatusMeta(status: string): {
   label: string;
   bg: string;

@@ -1,5 +1,5 @@
-import { Check, CheckCircle2, Copy, ExternalLink, Lock, MessageCircle } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { Camera, Check, CheckCircle2, Copy, ExternalLink, Lock, MessageCircle, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Modal } from './Modal';
 import {
   ADMISSIONS_WHATSAPP_NUMBER,
@@ -8,7 +8,11 @@ import {
   submitAdmissionApplication,
 } from '../lib/firestoreService';
 import type { Course } from '../lib/types';
-import { cleanCnicDigits, formatCnic, formatPKR } from '../lib/utils';
+import { cleanCnicDigits, formatCnic, formatFileSize, formatPKR } from '../lib/utils';
+
+const MAX_ADMISSION_PHOTO_BYTES = 5 * 1024 * 1024;
+const ALLOWED_PHOTO_EXTENSIONS = ['jpg', 'jpeg', 'png'];
+const ALLOWED_PHOTO_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
 
 const EDUCATION_OPTIONS = [
   'Middle',
@@ -36,6 +40,10 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
   const [education, setEducation] = useState('');
   const [otherEducation, setOtherEducation] = useState('');
   const [address, setAddress] = useState('');
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState('');
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -53,6 +61,18 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
     allCourses.find((c) => c.id === selectedCourseId) || course || null;
 
   useEffect(() => {
+    if (!photoFile) {
+      setPhotoPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(photoFile);
+    setPhotoPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [photoFile]);
+
+  useEffect(() => {
     if (open && course) {
       setSelectedCourseId(course.id);
       setFullName('');
@@ -62,12 +82,40 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
       setEducation('');
       setOtherEducation('');
       setAddress('');
+      setPhotoFile(null);
+      setPhotoError('');
+      if (photoInputRef.current) {
+        photoInputRef.current.value = '';
+      }
       setError('');
       setCopied(false);
       setSavedResult(null);
       setSubmitting(false);
     }
   }, [open, course]);
+
+  const handlePhotoChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPhotoError('');
+    setError('');
+    const ext = file.name.toLowerCase().split('.').pop() || '';
+    const typeLower = (file.type || '').toLowerCase();
+    const validType =
+      ALLOWED_PHOTO_EXTENSIONS.includes(ext) &&
+      (!typeLower || ALLOWED_PHOTO_MIME_TYPES.includes(typeLower));
+    if (!validType) {
+      setPhotoError('Only JPG, JPEG, and PNG images are allowed.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > MAX_ADMISSION_PHOTO_BYTES) {
+      setPhotoError('Image size must be 5 MB or smaller.');
+      e.target.value = '';
+      return;
+    }
+    setPhotoFile(file);
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -106,6 +154,11 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
       setError('Please select or enter your education qualification.');
       return;
     }
+    if (!photoFile) {
+      setPhotoError('Please upload a student picture (JPG, JPEG, or PNG, max 5 MB).');
+      setError('Please upload a student picture before submitting your admission form.');
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -117,6 +170,7 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
         course: activeCourse,
         education: resolvedEducation,
         address: address.trim(),
+        photoFile,
       });
 
       const message = buildAdmissionWhatsAppMessage({
@@ -390,6 +444,63 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
                 />
               </div>
             )}
+
+            <div className="sm:col-span-2">
+              <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
+                Student Picture <span className="text-red-600">*</span>
+              </label>
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                onChange={handlePhotoChange}
+                className="sr-only"
+                id="admission-student-photo-input"
+              />
+              {photoPreviewUrl && photoFile ? (
+                <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <img
+                    src={photoPreviewUrl}
+                    alt="Selected student picture preview"
+                    className="w-24 h-24 rounded-lg object-cover border border-slate-300 bg-white shrink-0"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="text-sm font-semibold text-[#0B192C] truncate">{photoFile.name}</p>
+                    <p className="text-xs text-slate-500">
+                      {formatFileSize(photoFile.size)} · Ready to upload with your admission
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => photoInputRef.current?.click()}
+                      className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded-lg transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Change Picture
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <label
+                  htmlFor="admission-student-photo-input"
+                  className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-3 p-4 border-2 border-dashed border-slate-300 hover:border-[#1D4ED8] bg-slate-50/70 hover:bg-blue-50/40 rounded-xl cursor-pointer transition-colors"
+                >
+                  <div className="w-11 h-11 rounded-full bg-blue-100 text-[#1D4ED8] flex items-center justify-center shrink-0">
+                    <Camera className="w-5 h-5" />
+                  </div>
+                  <div className="text-center sm:text-left">
+                    <p className="text-sm font-semibold text-[#0B192C]">
+                      Upload Student Picture
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      JPG, JPEG, or PNG · Maximum size 5 MB
+                    </p>
+                  </div>
+                </label>
+              )}
+              {photoError && (
+                <p className="mt-1.5 text-xs font-medium text-red-700">{photoError}</p>
+              )}
+            </div>
           </div>
 
           {error && (

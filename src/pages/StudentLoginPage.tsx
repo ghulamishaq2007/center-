@@ -1,5 +1,5 @@
 import { ArrowLeft, Eye, EyeOff, Lock, UserCheck } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { BrandMark } from '../components/BrandMark';
 import { Modal } from '../components/Modal';
 import { useAuth } from '../context/AuthContext';
@@ -27,6 +27,7 @@ export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute)
   const [resetPhone, setResetPhone] = useState('');
   const [resetNote, setResetNote] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
+  const resetInFlightRef = useRef(false);
   const [resetMessage, setResetMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -57,21 +58,51 @@ export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute)
 
   const handleResetSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (resetInFlightRef.current || resetBusy) return;
     setResetMessage(null);
-    if (cleanCnicDigits(resetCnic).length !== 13) {
+    const digits = cleanCnicDigits(resetCnic);
+    const phoneDigits = resetPhone.replace(/\D/g, '');
+    if (digits.length !== 13) {
       setResetMessage({ type: 'err', text: 'Enter your valid 13-digit CNIC / B-Form number.' });
       return;
     }
+    if (phoneDigits.length < 7) {
+      setResetMessage({
+        type: 'err',
+        text: 'Enter your registered mobile number (at least 7 digits).',
+      });
+      return;
+    }
+
+    const sessionKey = `leh_pwd_reset_sent_${digits}`;
+    try {
+      if (window.sessionStorage.getItem(sessionKey) === '1') {
+        setResetMessage({
+          type: 'ok',
+          text: 'A password reset request has already been submitted in this session. Please wait for the institute administration to review it.',
+        });
+        return;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+
+    resetInFlightRef.current = true;
     setResetBusy(true);
     try {
       await createPasswordResetRequest({
         cnic: formatCnic(resetCnic),
-        phone: resetPhone,
+        phone: resetPhone.trim(),
         note: resetNote,
       });
+      try {
+        window.sessionStorage.setItem(sessionKey, '1');
+      } catch {
+        // Ignore storage access errors
+      }
       setResetMessage({
         type: 'ok',
-        text: 'Your password reset request has been sent to the institute administration. You will be contacted shortly.',
+        text: 'If the provided CNIC / B-Form and mobile number match a registered student account, your password reset request has been saved for admin review.',
       });
       setResetCnic('');
       setResetPhone('');
@@ -79,9 +110,10 @@ export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute)
     } catch {
       setResetMessage({
         type: 'err',
-        text: 'Unable to submit your request right now. Please try again.',
+        text: 'Unable to submit your request right now. Please try again later.',
       });
     } finally {
+      resetInFlightRef.current = false;
       setResetBusy(false);
     }
   };
@@ -280,10 +312,11 @@ export function StudentLoginPage({ onNavigate }: { onNavigate: (route: AppRoute)
           </div>
           <div>
             <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
-              Registered Phone / WhatsApp
+              Registered Mobile Number
             </label>
             <input
               type="tel"
+              required
               value={resetPhone}
               onChange={(e) => setResetPhone(e.target.value)}
               placeholder="0300-0000000"

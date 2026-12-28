@@ -1,8 +1,10 @@
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from './firebase';
 import {
+  ADMISSION_PHOTO_SCHEME,
   PAYMENT_FILE_SCHEME,
   SUBMISSION_FILE_SCHEME,
+  getAdmissionPhotoId,
   getPaymentFileId,
   getSubmissionFileId,
 } from './utils';
@@ -311,20 +313,67 @@ function dataUrlToBlob(dataUrl: string): Blob {
   return new Blob([bytes], { type: mime });
 }
 
+export async function prepareAdmissionPhotoPayload(file: File): Promise<{
+  mimeType: 'image/jpeg' | 'image/png';
+  size: number;
+  dataUrl: string;
+}> {
+  if (!file || file.size === 0) {
+    throw new Error('Please select a valid student picture.');
+  }
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  const typeLower = (file.type || '').toLowerCase();
+  const isAllowed =
+    ['jpg', 'jpeg', 'png'].includes(ext) ||
+    ['image/jpeg', 'image/jpg', 'image/png'].includes(typeLower);
+  if (!isAllowed) {
+    throw new Error('Only JPG, JPEG, and PNG images are allowed for Student Picture.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Student Picture must be 5 MB or smaller.');
+  }
+  const prepared = await prepareImageDataUrl(file);
+  return {
+    mimeType: prepared.mimeType,
+    size: file.size,
+    dataUrl: prepared.dataUrl,
+  };
+}
+
+export function cacheAdmissionPhotoBlobUrl(admissionId: string, dataUrl: string): void {
+  const cacheKey = `admission:${admissionId}`;
+  const prev = blobUrlCache.get(cacheKey);
+  if (prev) URL.revokeObjectURL(prev);
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+}
+
 export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string> {
   const isPayment = fileUrl.startsWith(PAYMENT_FILE_SCHEME);
   const isSubmission = fileUrl.startsWith(SUBMISSION_FILE_SCHEME);
-  if (!isPayment && !isSubmission) return fileUrl;
+  const isAdmissionPhoto = fileUrl.startsWith(ADMISSION_PHOTO_SCHEME);
+  if (!isPayment && !isSubmission && !isAdmissionPhoto) return fileUrl;
 
-  const docId = isPayment ? getPaymentFileId(fileUrl) : getSubmissionFileId(fileUrl);
+  const docId = isPayment
+    ? getPaymentFileId(fileUrl)
+    : isAdmissionPhoto
+    ? getAdmissionPhotoId(fileUrl)
+    : getSubmissionFileId(fileUrl);
   if (!docId) {
     throw new Error('Invalid stored file reference.');
   }
-  const cacheKey = isPayment ? `payment:${docId}` : docId;
+  const cacheKey = isPayment
+    ? `payment:${docId}`
+    : isAdmissionPhoto
+    ? `admission:${docId}`
+    : docId;
   const existing = blobUrlCache.get(cacheKey);
   if (existing) return existing;
 
-  const collectionName = isPayment ? 'paymentProofFiles' : 'submissionFiles';
+  const collectionName = isPayment
+    ? 'paymentProofFiles'
+    : isAdmissionPhoto
+    ? 'admissionPhotos'
+    : 'submissionFiles';
   let snap;
   try {
     snap = await getDoc(doc(db, collectionName, docId));
@@ -335,12 +384,16 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
       throw new Error(
         isPayment
           ? 'Permission denied while accessing this payment screenshot. Verify your account has permission to view payment proofs.'
+          : isAdmissionPhoto
+          ? 'Permission denied while accessing this student picture.'
           : 'Permission denied while accessing this submission file.'
       );
     }
     throw new Error(
       isPayment
         ? 'Unable to load the payment screenshot from the database. Please try again.'
+        : isAdmissionPhoto
+        ? 'Unable to load the student picture from the database. Please try again.'
         : 'Unable to load the submission file from the database. Please try again.'
     );
   }
@@ -348,6 +401,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     throw new Error(
       isPayment
         ? 'Payment screenshot file is missing from the database for this record.'
+        : isAdmissionPhoto
+        ? 'Student picture could not be found in the database.'
         : 'Submission file is missing from the database for this record.'
     );
   }
