@@ -1,6 +1,8 @@
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -11,10 +13,11 @@ import {
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { useMemo, useState, type FormEvent } from 'react';
 import { Modal } from '../Modal';
+import { SubmissionFileThumb } from '../SubmissionFileLink';
 import { auth, db } from '../../lib/firebase';
 import { logStaffActivity, type AuditActor } from '../../lib/staffService';
 import type { PasswordResetRequest, Student } from '../../lib/types';
-import { cleanCnicDigits, formatTimestamp, maskCnic } from '../../lib/utils';
+import { cleanCnicDigits, formatTimestamp, isValidStudentPhotoUrl, maskCnic } from '../../lib/utils';
 
 export function AdminResetPasswordModal({
   open,
@@ -178,16 +181,39 @@ export function AdminResetPasswordModal({
     >
       {student && (
         <div className="space-y-4 text-sm">
-          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 space-y-1">
-            <p>
-              <strong className="text-[#0B192C]">CNIC / B-Form:</strong>{' '}
-              <span className="font-mono">{maskCnic(student.cnic)}</span>
-            </p>
-            <p>
-              <strong className="text-[#0B192C]">Registered Mobile:</strong>{' '}
-              <span className="font-mono">{student.phone}</span>
-            </p>
-            <p className="text-slate-500 pt-1">
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 space-y-2.5">
+            <div className="flex items-center gap-3">
+              {isValidStudentPhotoUrl(student.photoUrl) ? (
+                <div className="w-12 h-12 rounded-full overflow-hidden border border-slate-300 bg-white shrink-0">
+                  <SubmissionFileThumb
+                    fileUrl={student.photoUrl}
+                    alt={student.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              ) : (
+                <div className="w-12 h-12 rounded-full bg-[#0B192C] text-white text-sm font-bold flex items-center justify-center shrink-0">
+                  {student.fullName.slice(0, 1).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm font-bold text-[#0B192C] truncate">{student.fullName}</p>
+                <p className="font-mono text-slate-500">{student.studentId}</p>
+                <p>
+                  <strong className="text-[#0B192C]">CNIC / B-Form:</strong>{' '}
+                  <span className="font-mono">{maskCnic(student.cnic)}</span>
+                </p>
+                <p>
+                  <strong className="text-[#0B192C]">Registration Date:</strong>{' '}
+                  <span className="font-mono">{student.admissionDate || '—'}</span>
+                </p>
+                <p>
+                  <strong className="text-[#0B192C]">Registered Mobile:</strong>{' '}
+                  <span className="font-mono">{student.phone}</span>
+                </p>
+              </div>
+            </div>
+            <p className="text-slate-500 pt-1 border-t border-slate-200">
               Passwords are updated directly in Firebase Authentication through a trusted server endpoint. Original and temporary passwords are never stored in Firestore.
             </p>
           </div>
@@ -325,9 +351,10 @@ export function AdminResetPasswordModal({
                       void navigator.clipboard?.writeText(tempPassword);
                       setCopied(true);
                     }}
-                    className="px-2.5 py-1 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 rounded"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded whitespace-nowrap shrink-0"
                   >
-                    {copied ? 'Copied' : 'Copy'}
+                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copied ? 'Copied' : 'Copy Password'}
                   </button>
                 </div>
               </div>
