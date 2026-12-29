@@ -243,6 +243,7 @@ export function AdmissionModal({
         faceCount: -1,
         confidenceScore: 0,
         faceDetectorAvailable: false,
+        backendVerified: false,
       });
       setPhotoError(message);
     } finally {
@@ -334,10 +335,10 @@ export function AdmissionModal({
       setError('Please wait for student photograph verification to complete.');
       return;
     }
-    if (!photoCheck || !photoCheck.passed || photoCheck.status === 'rejected') {
+    if (!photoCheck || !photoCheck.passed || !photoCheck.backendVerified || photoCheck.status === 'rejected') {
       const reason =
         photoCheck?.rejectionReason ||
-        'Your photograph did not pass face verification. Please upload a clear front-facing photo showing a human face.';
+        'Your photograph did not pass full-face visibility verification. Please upload a clear front-facing photo showing both eyes, nose, mouth, and chin completely uncovered.';
       setPhotoError(reason);
       setError(reason);
       return;
@@ -472,7 +473,11 @@ export function AdmissionModal({
     : undefined;
 
   const isSubmitBlocked =
-    submitting || photoChecking || !photoFile || !photoCheck?.passed;
+    submitting ||
+    photoChecking ||
+    !photoFile ||
+    !photoCheck?.passed ||
+    !photoCheck?.backendVerified;
 
   return (
     <Modal
@@ -862,8 +867,9 @@ export function AdmissionModal({
               </label>
               <p className="text-[11px] text-slate-600">
                 Upload a <strong>clear, recent, front-facing human photograph</strong> with good
-                lighting. Product photos, wallpapers, landscapes, animals, blurry images, masks, and
-                sunglasses are not accepted.
+                lighting where <strong>both eyes, nose, mouth, and chin are completely uncovered</strong>.
+                Hands on the face, masks, scarves, sunglasses, side profiles, partial or blurred
+                faces, bed/room photos, product photos, wallpapers, and landscapes are rejected.
               </p>
               <input
                 ref={photoInputRef}
@@ -915,7 +921,7 @@ export function AdmissionModal({
                   {photoChecking ? (
                     <div className="flex items-center gap-2 p-2.5 text-xs text-slate-700 bg-white border border-slate-200 rounded-lg">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
-                      Verifying human face visibility and image clarity...
+                      Checking full-face visibility (both eyes, nose, mouth, chin) on device and server...
                     </div>
                   ) : photoCheck ? (
                     !photoCheck.passed ? (
@@ -926,8 +932,8 @@ export function AdmissionModal({
                         </div>
                         <p>{photoCheck.rejectionReason}</p>
                         <p className="text-[11px] opacity-85 pt-0.5">
-                          Please upload a clear, well-lit, solo front-facing photograph of the
-                          student to continue.
+                          Please upload a clear, well-lit, solo front-facing photograph with your
+                          eyes, nose, mouth, and chin completely uncovered to continue.
                         </p>
                       </div>
                     ) : (
@@ -946,8 +952,8 @@ export function AdmissionModal({
                           )}
                           <span>
                             {photoCheck.status === 'flagged'
-                              ? 'Human Face Detected — Flagged for Manual Admin Review'
-                              : 'Human Face Detected — Pending Manual Admin Approval'}
+                              ? 'Sent for Manual Admin Review — Uncertain Visibility'
+                              : 'Full-Face Visibility Passed — Pending Manual Admin Approval'}
                           </span>
                         </div>
                         {photoCheck.warnings.length > 0 && (
@@ -958,10 +964,10 @@ export function AdmissionModal({
                           </ul>
                         )}
                         <p className="text-[11px] opacity-85 pt-0.5">
-                          Note: Face detection checks only whether a clear human face is visible in
-                          the photo — it does not confirm a person&apos;s real identity. An
-                          authorized administrator will manually review and approve or reject every
-                          photograph.
+                          Note: Automated checks confirm only image clarity and unobstructed face
+                          visibility — they do not confirm a person&apos;s real identity. Your photo
+                          is revalidated on the server on submit and manually reviewed by an
+                          authorized administrator.
                         </p>
                       </div>
                     )
@@ -980,8 +986,8 @@ export function AdmissionModal({
                       Upload Student Photograph
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Clear front-facing human photo (JPG, JPEG, PNG · Max 5 MB) · No mask or
-                      sunglasses
+                      Clear front-facing photo (JPG, JPEG, PNG · Max 5 MB) · Both eyes, nose, mouth
+                      &amp; chin uncovered
                     </p>
                   </div>
                 </label>

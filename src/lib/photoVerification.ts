@@ -1,4 +1,9 @@
-import { FaceDetector, FilesetResolver, type Detection } from '@mediapipe/tasks-vision';
+import {
+  FaceLandmarker,
+  FilesetResolver,
+  HandLandmarker,
+  type NormalizedLandmark,
+} from '@mediapipe/tasks-vision';
 import type { PhotoVerificationStatus } from './types';
 
 export const MAX_STUDENT_PHOTO_BYTES = 5 * 1024 * 1024;
@@ -6,10 +11,28 @@ export const ALLOWED_STUDENT_PHOTO_EXTENSIONS = ['jpg', 'jpeg', 'png'];
 export const ALLOWED_STUDENT_PHOTO_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
 
 const MEDIAPIPE_WASM_BASE = '/mediapipe/wasm';
-const MEDIAPIPE_FACE_MODEL_URL = '/mediapipe/models/blaze_face_short_range.tflite';
+const FACE_LANDMARKER_MODEL_URL = '/mediapipe/models/face_landmarker.task';
+const HAND_LANDMARKER_MODEL_URL = '/mediapipe/models/hand_landmarker.task';
 
-const MIN_DETECTION_CONFIDENCE = 0.6;
-const STRICT_PASS_CONFIDENCE = 0.68;
+// Key MediaPipe 478-landmark indices for full-face visibility geometry
+const FACE_KEY_INDICES = {
+  forehead: 10,
+  chin: 152,
+  leftCheek: 234,
+  rightCheek: 454,
+  leftEyeOuter: 33,
+  leftEyeInner: 133,
+  rightEyeInner: 362,
+  rightEyeOuter: 263,
+  noseTip: 1,
+  noseBridge: 6,
+  noseLeft: 98,
+  noseRight: 327,
+  mouthLeft: 61,
+  mouthRight: 291,
+  upperLip: 13,
+  lowerLip: 14,
+};
 
 export type PhotoCheckFlag =
   | 'face_missing'
@@ -18,21 +41,41 @@ export type PhotoCheckFlag =
   | 'face_too_small'
   | 'face_cropped'
   | 'face_off_center'
+  | 'side_profile'
+  | 'hand_covering_face'
+  | 'mask_or_scarf'
+  | 'sunglasses'
+  | 'eyes_not_visible'
+  | 'nose_not_visible'
+  | 'mouth_not_visible'
+  | 'chin_not_visible'
   | 'excessive_blur'
   | 'mild_blur'
   | 'low_resolution'
   | 'too_dark'
   | 'too_bright'
   | 'possible_occlusion'
-  | 'possible_sunglasses'
-  | 'possible_mask'
   | 'detector_unavailable'
   | 'manual_review_recommended';
 
+export interface BackendPhotoVerdict {
+  passed: boolean;
+  status: Extract<PhotoVerificationStatus, 'pending_review' | 'flagged' | 'rejected'>;
+  decision: 'passed' | 'manual_review' | 'rejected';
+  flags: string[];
+  rejectionReason?: string;
+  warnings: string[];
+  summary: string;
+  faceCount: number;
+  confidence: 'high' | 'medium' | 'low';
+  backendChecked: true;
+}
+
 export interface PhotoVerificationCheckResult {
   /**
-   * True ONLY when a real human face was confidently detected and no blocking
-   * rejection rule was triggered. Form submission must be blocked when false.
+   * True ONLY when full-face visibility checks passed (no missing face, no hand/mask/scarf/sunglasses
+   * covering eyes/nose/mouth/chin, front-facing, sharp, solo human face).
+   * Form submission must be blocked when false.
    */
   passed: boolean;
   status: Extract<PhotoVerificationStatus, 'pending_review' | 'flagged' | 'rejected'>;
@@ -46,51 +89,90 @@ export interface PhotoVerificationCheckResult {
   blurScore: number;
   brightnessScore: number;
   faceCount: number; // -1 when face detector failed to initialize
-  confidenceScore: number; // 0..1 highest detection score
+  confidenceScore: number; // 0..1
   faceDetectorAvailable: boolean;
+  backendVerified: boolean;
 }
 
 export const PHOTO_FLAG_LABELS: Record<string, string> = {
   face_missing: 'No human face detected',
   multiple_faces: 'Multiple faces detected',
-  low_face_confidence: 'Face is unclear or low confidence',
+  low_face_confidence: 'Face is unclear or obscured',
   face_too_small: 'Face appears too far or small',
-  face_cropped: 'Face is partially cut off',
+  face_cropped: 'Partial or cropped face',
   face_off_center: 'Face is off-center',
+  side_profile: 'Side profile / head turned',
+  hand_covering_face: 'Hand covering face',
+  mask_or_scarf: 'Mask or scarf covering face',
+  sunglasses: 'Sunglasses or dark eyewear',
+  eyes_not_visible: 'Both eyes not clearly visible',
+  nose_not_visible: 'Nose not clearly visible',
+  mouth_not_visible: 'Mouth not clearly visible',
+  chin_not_visible: 'Chin not clearly visible',
   excessive_blur: 'Photo is too blurry',
-  mild_blur: 'Photo is slightly soft / blurry',
+  mild_blur: 'Photo is slightly soft',
   low_resolution: 'Low image resolution',
   too_dark: 'Photo is too dark / low light',
   too_bright: 'Photo is overexposed / too bright',
   possible_occlusion: 'Face may be partially covered',
-  possible_sunglasses: 'Possible sunglasses or dark eye region',
-  possible_mask: 'Possible mask or covered lower face',
   detector_unavailable: 'Face verification unavailable',
-  manual_review_recommended: 'Manual admin check required',
+  manual_review_recommended: 'Manual admin review required',
 };
 
-let detectorPromise: Promise<FaceDetector> | null = null;
+let faceLandmarkerPromise: Promise<FaceLandmarker> | null = null;
+let handLandmarkerPromise: Promise<HandLandmarker> | null = null;
 
-async function getFaceDetector(): Promise<FaceDetector> {
-  if (!detectorPromise) {
-    detectorPromise = (async () => {
+function resolveVerifyEndpoint(): string {
+  const rawBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  return rawBase ? `${rawBase}/api/verify-student-photo` : '/api/verify-student-photo';
+}
+
+async function getFaceLandmarker(): Promise<FaceLandmarker> {
+  if (!faceLandmarkerPromise) {
+    faceLandmarkerPromise = (async () => {
       const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_BASE);
-      return FaceDetector.createFromOptions(vision, {
+      return FaceLandmarker.createFromOptions(vision, {
         baseOptions: {
-          modelAssetPath: MEDIAPIPE_FACE_MODEL_URL,
+          modelAssetPath: FACE_LANDMARKER_MODEL_URL,
           delegate: 'CPU',
         },
         runningMode: 'IMAGE',
-        minDetectionConfidence: MIN_DETECTION_CONFIDENCE,
-        minSuppressionThreshold: 0.3,
+        numFaces: 3,
+        minFaceDetectionConfidence: 0.65,
+        minFacePresenceConfidence: 0.65,
+        minTrackingConfidence: 0.65,
+        outputFacialTransformationMatrixes: true,
+        outputFaceBlendshapes: false,
       });
     })().catch((err) => {
-      // Allow clean retry on subsequent upload attempts if init fails transiently
-      detectorPromise = null;
+      faceLandmarkerPromise = null;
       throw err;
     });
   }
-  return detectorPromise;
+  return faceLandmarkerPromise;
+}
+
+async function getHandLandmarker(): Promise<HandLandmarker> {
+  if (!handLandmarkerPromise) {
+    handLandmarkerPromise = (async () => {
+      const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_BASE);
+      return HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: HAND_LANDMARKER_MODEL_URL,
+          delegate: 'CPU',
+        },
+        runningMode: 'IMAGE',
+        numHands: 2,
+        minHandDetectionConfidence: 0.45,
+        minHandPresenceConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+      });
+    })().catch((err) => {
+      handLandmarkerPromise = null;
+      throw err;
+    });
+  }
+  return handLandmarkerPromise;
 }
 
 export function validateStudentPhotoFile(file: File): string | null {
@@ -129,7 +211,7 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
   });
 }
 
-function renderNormalizedCanvas(img: HTMLImageElement, maxDim = 640): HTMLCanvasElement {
+function renderNormalizedCanvas(img: HTMLImageElement, maxDim = 768): HTMLCanvasElement {
   const natW = img.naturalWidth || 1;
   const natH = img.naturalHeight || 1;
   const scale = Math.min(1, maxDim / Math.max(natW, natH));
@@ -151,11 +233,10 @@ function computeSharpnessAndBrightness(
 ): {
   blurScore: number;
   brightnessScore: number;
-  contrastStd: number;
 } {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    return { blurScore: 0, brightnessScore: 0, contrastStd: 0 };
+    return { blurScore: 0, brightnessScore: 0 };
   }
 
   const rx = region ? Math.max(0, Math.floor(region.x)) : 0;
@@ -167,7 +248,6 @@ function computeSharpnessAndBrightness(
     ? Math.max(12, Math.min(canvas.height - ry, Math.ceil(region.height)))
     : canvas.height;
 
-  // Downsample large regions to max 220px for consistent Laplacian variance scale
   const sampleScale = Math.min(1, 220 / Math.max(rw, rh));
   const sw = Math.max(12, Math.round(rw * sampleScale));
   const sh = Math.max(12, Math.round(rh * sampleScale));
@@ -177,27 +257,19 @@ function computeSharpnessAndBrightness(
   temp.height = sh;
   const tctx = temp.getContext('2d', { willReadFrequently: true });
   if (!tctx) {
-    return { blurScore: 0, brightnessScore: 0, contrastStd: 0 };
+    return { blurScore: 0, brightnessScore: 0 };
   }
   tctx.drawImage(canvas, rx, ry, rw, rh, 0, 0, sw, sh);
 
   const { data } = tctx.getImageData(0, 0, sw, sh);
   const gray = new Float32Array(sw * sh);
-
   let sumLum = 0;
-  let sumLumSq = 0;
   for (let i = 0; i < sw * sh; i += 1) {
-    const r = data[i * 4];
-    const g = data[i * 4 + 1];
-    const b = data[i * 4 + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const lum = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
     gray[i] = lum;
     sumLum += lum;
-    sumLumSq += lum * lum;
   }
-  const n = sw * sh;
-  const brightnessScore = sumLum / n;
-  const contrastStd = Math.sqrt(Math.max(0, sumLumSq / n - brightnessScore * brightnessScore));
+  const brightnessScore = sumLum / (sw * sh);
 
   let lapSum = 0;
   let lapSqSum = 0;
@@ -207,123 +279,144 @@ function computeSharpnessAndBrightness(
     for (let x = 1; x < sw - 1; x += 1) {
       const idx = row + x;
       const lap =
-        gray[idx - sw] +
-        gray[idx + sw] +
-        gray[idx - 1] +
-        gray[idx + 1] -
-        4 * gray[idx];
+        gray[idx - sw] + gray[idx + sw] + gray[idx - 1] + gray[idx + 1] - 4 * gray[idx];
       lapSum += lap;
       lapSqSum += lap * lap;
       count += 1;
     }
   }
   if (count === 0) {
-    return {
-      blurScore: 0,
-      brightnessScore: Math.round(brightnessScore),
-      contrastStd: Math.round(contrastStd),
-    };
+    return { blurScore: 0, brightnessScore: Math.round(brightnessScore) };
   }
   const mean = lapSum / count;
   const variance = Math.max(0, lapSqSum / count - mean * mean);
   return {
     blurScore: Math.round(variance),
     brightnessScore: Math.round(brightnessScore),
-    contrastStd: Math.round(contrastStd),
+  };
+}
+
+function getLandmarkBounds(landmarks: NormalizedLandmark[]): {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  width: number;
+  height: number;
+} {
+  let minX = 1;
+  let maxX = 0;
+  let minY = 1;
+  let maxY = 0;
+  for (const pt of landmarks) {
+    if (pt.x < minX) minX = pt.x;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  return {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+  };
+}
+
+function estimateHeadPoseDegrees(matrixData?: Float32Array | number[]): {
+  yaw: number;
+  pitch: number;
+  roll: number;
+} | null {
+  if (!matrixData || matrixData.length < 16) return null;
+  // Column-major 4x4 transformation matrix from MediaPipe FaceLandmarker
+  const m00 = matrixData[0];
+  const m10 = matrixData[1];
+  const m20 = matrixData[2];
+  const m21 = matrixData[6];
+  const m22 = matrixData[10];
+
+  const sy = Math.sqrt(m00 * m00 + m10 * m10);
+  const toDeg = 180 / Math.PI;
+  if (sy < 1e-6) {
+    return {
+      yaw: Math.atan2(-m20, sy) * toDeg,
+      pitch: Math.atan2(m21, m22) * toDeg,
+      roll: 0,
+    };
+  }
+  return {
+    yaw: Math.atan2(-m20, sy) * toDeg,
+    pitch: Math.atan2(m21, m22) * toDeg,
+    roll: Math.atan2(m10, m00) * toDeg,
   };
 }
 
 /**
- * Best-effort heuristic for flagging potential sunglasses (very dark eye band relative to cheeks)
- * or masks/covered lower face (very low color/luminance variance or sharp unnatural color block
- * in lower half of detected face). Only flags for manual admin review — never claims identity.
+ * Checks whether ANY detected hand landmark overlaps the face bounding box or core facial features
+ * (eyes, nose, mouth, chin). Catches hands resting over the nose/mouth even when FaceLandmarker
+ * interpolates landmarks behind the hand!
  */
-function inspectFaceOcclusionSignals(
-  canvas: HTMLCanvasElement,
-  box: { originX: number; originY: number; width: number; height: number }
-): { possibleSunglasses: boolean; possibleMask: boolean } {
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx || box.width < 24 || box.height < 24) {
-    return { possibleSunglasses: false, possibleMask: false };
-  }
+function detectHandCoveringFace(
+  hands: NormalizedLandmark[][],
+  faceLandmarks: NormalizedLandmark[]
+): string[] {
+  if (!hands.length || !faceLandmarks.length) return [];
+  const fb = getLandmarkBounds(faceLandmarks);
+  const padX = fb.width * 0.04;
+  const padY = fb.height * 0.04;
 
-  const sampleStats = (
-    rx: number,
-    ry: number,
-    rw: number,
-    rh: number
-  ): { avgLum: number; stdLum: number; avgSat: number; darkRatio: number } | null => {
-    const x = Math.max(0, Math.floor(rx));
-    const y = Math.max(0, Math.floor(ry));
-    const w = Math.max(4, Math.min(canvas.width - x, Math.floor(rw)));
-    const h = Math.max(4, Math.min(canvas.height - y, Math.floor(rh)));
-    if (w < 4 || h < 4) return null;
+  const nosePt = faceLandmarks[FACE_KEY_INDICES.noseTip];
+  const upperLip = faceLandmarks[FACE_KEY_INDICES.upperLip];
+  const lowerLip = faceLandmarks[FACE_KEY_INDICES.lowerLip];
+  const chinPt = faceLandmarks[FACE_KEY_INDICES.chin];
+  const leftEye = faceLandmarks[FACE_KEY_INDICES.leftEyeOuter];
+  const rightEye = faceLandmarks[FACE_KEY_INDICES.rightEyeOuter];
 
-    const { data } = ctx.getImageData(x, y, w, h);
-    let sumLum = 0;
-    let sumLumSq = 0;
-    let sumSat = 0;
-    let darkCount = 0;
-    const total = w * h;
-    for (let i = 0; i < total; i += 1) {
-      const r = data[i * 4];
-      const g = data[i * 4 + 1];
-      const b = data[i * 4 + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const mx = Math.max(r, g, b);
-      const mn = Math.min(r, g, b);
-      const sat = mx === 0 ? 0 : (mx - mn) / mx;
-      sumLum += lum;
-      sumLumSq += lum * lum;
-      sumSat += sat;
-      if (lum < 42) darkCount += 1;
-    }
-    const avgLum = sumLum / total;
-    const stdLum = Math.sqrt(Math.max(0, sumLumSq / total - avgLum * avgLum));
-    return { avgLum, stdLum, avgSat: sumSat / total, darkRatio: darkCount / total };
-  };
+  const hitParts = new Set<string>();
+  for (const hand of hands) {
+    for (const pt of hand) {
+      const insideFaceBox =
+        pt.x >= fb.minX - padX &&
+        pt.x <= fb.maxX + padX &&
+        pt.y >= fb.minY - padY &&
+        pt.y <= fb.maxY + padY;
+      if (!insideFaceBox) continue;
 
-  // Eye region (22%–46% height) vs upper-cheek/forehead baseline
-  const eyeBand = sampleStats(
-    box.originX + box.width * 0.12,
-    box.originY + box.height * 0.22,
-    box.width * 0.76,
-    box.height * 0.22
-  );
-  const cheekBand = sampleStats(
-    box.originX + box.width * 0.18,
-    box.originY + box.height * 0.48,
-    box.width * 0.64,
-    box.height * 0.16
-  );
-  const lowerFaceBand = sampleStats(
-    box.originX + box.width * 0.18,
-    box.originY + box.height * 0.62,
-    box.width * 0.64,
-    box.height * 0.30
-  );
-
-  let possibleSunglasses = false;
-  if (eyeBand && cheekBand) {
-    // Dark sunglasses typically drop eye-band luminance steeply below mid-face brightness
-    if (eyeBand.darkRatio > 0.38 && cheekBand.avgLum - eyeBand.avgLum > 42) {
-      possibleSunglasses = true;
-    } else if (eyeBand.avgLum < 45 && cheekBand.avgLum > 85) {
-      possibleSunglasses = true;
+      if (leftEye && rightEye) {
+        const eyeTop = Math.min(leftEye.y, rightEye.y) - fb.height * 0.1;
+        const eyeBottom = Math.max(leftEye.y, rightEye.y) + fb.height * 0.1;
+        if (pt.y >= eyeTop && pt.y <= eyeBottom) {
+          hitParts.add('eyes');
+        }
+      }
+      if (nosePt) {
+        const noseTop = nosePt.y - fb.height * 0.16;
+        const noseBottom = nosePt.y + fb.height * 0.08;
+        const noseLeft = nosePt.x - fb.width * 0.22;
+        const noseRight = nosePt.x + fb.width * 0.22;
+        if (pt.x >= noseLeft && pt.x <= noseRight && pt.y >= noseTop && pt.y <= noseBottom) {
+          hitParts.add('nose');
+        }
+      }
+      if (upperLip && lowerLip) {
+        const mouthCenterY = (upperLip.y + lowerLip.y) / 2;
+        const mouthTop = mouthCenterY - fb.height * 0.1;
+        const mouthBottom = mouthCenterY + fb.height * 0.12;
+        if (pt.y >= mouthTop && pt.y <= mouthBottom) {
+          hitParts.add('mouth');
+        }
+      }
+      if (chinPt && pt.y >= chinPt.y - fb.height * 0.14 && pt.y <= chinPt.y + fb.height * 0.08) {
+        hitParts.add('chin');
+      }
+      if (hitParts.size === 0) {
+        hitParts.add('face');
+      }
     }
   }
-
-  let possibleMask = false;
-  if (lowerFaceBand && cheekBand) {
-    // Solid surgical/cloth masks tend to produce flat texture and strong luminance/saturation shift vs skin
-    const lumJump = Math.abs(lowerFaceBand.avgLum - cheekBand.avgLum);
-    const satJump = Math.abs(lowerFaceBand.avgSat - cheekBand.avgSat);
-    if ((lumJump > 48 || satJump > 0.28) && lowerFaceBand.stdLum < 22) {
-      possibleMask = true;
-    }
-  }
-
-  return { possibleSunglasses, possibleMask };
+  return Array.from(hitParts);
 }
 
 function buildRejectionResult(params: {
@@ -336,6 +429,7 @@ function buildRejectionResult(params: {
   faceCount: number;
   confidenceScore: number;
   faceDetectorAvailable: boolean;
+  backendVerified: boolean;
 }): PhotoVerificationCheckResult {
   const uniqueFlags = Array.from(new Set(params.flags));
   const flagCodes = uniqueFlags.join(',').slice(0, 240);
@@ -355,15 +449,89 @@ function buildRejectionResult(params: {
     faceCount: params.faceCount,
     confidenceScore: params.confidenceScore,
     faceDetectorAvailable: params.faceDetectorAvailable,
+    backendVerified: params.backendVerified,
   };
 }
 
 /**
- * Strict client-side student photo verification using MediaPipe FaceDetector (BlazeFace).
- * - REJECTS photos with no detectable human face (products, wallpapers, landscapes, animals, etc.),
- *   multiple faces, severely cropped/small/blurry/dark images, or failed detection.
- * - FLAGS possible masks, sunglasses, borderline lighting, or off-center framing for manual review.
- * - NEVER claims to confirm a person's real identity — an authorized admin still manually reviews every photo.
+ * Sends the actual photograph bytes to POST /api/verify-student-photo for strict
+ * backend full-face occlusion & visibility classification (eyes, nose, mouth, chin,
+ * hands, masks, scarves, sunglasses, side profiles, blur, and non-face scenes).
+ */
+export async function revalidateStudentPhotoOnBackend(
+  file: File
+): Promise<BackendPhotoVerdict> {
+  const fileErr = validateStudentPhotoFile(file);
+  if (fileErr) {
+    throw new Error(fileErr);
+  }
+
+  const formData = new FormData();
+  formData.append('photo', file, file.name);
+
+  let response: Response;
+  try {
+    response = await fetch(resolveVerifyEndpoint(), {
+      method: 'POST',
+      body: formData,
+    });
+  } catch {
+    throw new Error(
+      'Unable to reach the server to verify your photograph. Please check your connection and try again.'
+    );
+  }
+
+  const rawText = await response.text();
+  let data: Partial<BackendPhotoVerdict> & { error?: string; code?: string } = {};
+  try {
+    data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+  } catch {
+    data = {};
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      data.error ||
+        'Backend photograph verification failed. Please wait a moment and try uploading again.'
+    );
+  }
+
+  return {
+    passed: Boolean(data.passed),
+    status:
+      data.status === 'pending_review' || data.status === 'flagged' || data.status === 'rejected'
+        ? data.status
+        : 'rejected',
+    decision:
+      data.decision === 'passed' || data.decision === 'manual_review' || data.decision === 'rejected'
+        ? data.decision
+        : 'rejected',
+    flags: Array.isArray(data.flags) ? data.flags.map(String) : [],
+    rejectionReason: data.rejectionReason,
+    warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+    summary:
+      typeof data.summary === 'string' && data.summary.trim()
+        ? data.summary.slice(0, 400)
+        : 'Backend face visibility verification completed. Does not confirm identity.',
+    faceCount: typeof data.faceCount === 'number' ? data.faceCount : 0,
+    confidence:
+      data.confidence === 'high' || data.confidence === 'medium' || data.confidence === 'low'
+        ? data.confidence
+        : 'low',
+    backendChecked: true,
+  };
+}
+
+/**
+ * Defense-in-depth strict student photo verification:
+ * 1) Local image sanity (type, size, resolution, exposure).
+ * 2) Client-side MediaPipe FaceLandmarker (478 3D landmarks + head pose yaw/pitch/roll)
+ *    and HandLandmarker (detects hands covering eyes/nose/mouth/chin).
+ * 3) Server-side occlusion & full-face visibility classifier (/api/verify-student-photo)
+ *    checking BOTH eyes, nose, mouth, chin, hands, masks, scarves, sunglasses, side profiles,
+ *    blur, and non-face scenes (beds, products, wallpapers, landscapes).
+ *
+ * NEVER claims to confirm a person's real identity.
  */
 export async function analyzeStudentPhoto(file: File): Promise<PhotoVerificationCheckResult> {
   const img = await loadImageElement(file);
@@ -382,10 +550,11 @@ export async function analyzeStudentPhoto(file: File): Promise<PhotoVerification
       faceCount: 0,
       confidenceScore: 0,
       faceDetectorAvailable: false,
+      backendVerified: false,
     });
   }
 
-  const canvas = renderNormalizedCanvas(img, 640);
+  const canvas = renderNormalizedCanvas(img, 768);
   const globalQuality = computeSharpnessAndBrightness(canvas);
 
   if (globalQuality.brightnessScore < 28) {
@@ -400,6 +569,7 @@ export async function analyzeStudentPhoto(file: File): Promise<PhotoVerification
       faceCount: 0,
       confidenceScore: 0,
       faceDetectorAvailable: false,
+      backendVerified: false,
     });
   }
   if (globalQuality.brightnessScore > 245) {
@@ -414,251 +584,307 @@ export async function analyzeStudentPhoto(file: File): Promise<PhotoVerification
       faceCount: 0,
       confidenceScore: 0,
       faceDetectorAvailable: false,
+      backendVerified: false,
     });
   }
 
-  // Run real MediaPipe human face detection (fail closed if detector fails to load)
-  let detections: Detection[];
+  // Layer 1: MediaPipe FaceLandmarker (478 3D mesh landmarks + head pose) & HandLandmarker
+  let faceCount = -1;
+  let faceLandmarks: NormalizedLandmark[] | null = null;
+  let handLandmarks: NormalizedLandmark[][] = [];
+  let headPose: { yaw: number; pitch: number; roll: number } | null = null;
+  let faceDetectorAvailable = false;
+
   try {
-    const detector = await getFaceDetector();
-    const result = detector.detect(canvas);
-    detections = Array.isArray(result?.detections) ? result.detections : [];
+    const faceLandmarker = await getFaceLandmarker();
+    faceDetectorAvailable = true;
+    const faceResult = faceLandmarker.detect(canvas);
+    const faces = Array.isArray(faceResult?.faceLandmarks) ? faceResult.faceLandmarks : [];
+    faceCount = faces.length;
+
+    if (faceCount === 0) {
+      return buildRejectionResult({
+        reason:
+          'No clear human face was detected. Product photos, bed/room photos, wallpapers, landscapes, animals, and fully covered faces are not accepted. Please upload a clear front-facing photo showing your entire face.',
+        flags: ['face_missing'],
+        width,
+        height,
+        blurScore: globalQuality.blurScore,
+        brightnessScore: globalQuality.brightnessScore,
+        faceCount: 0,
+        confidenceScore: 0,
+        faceDetectorAvailable: true,
+        backendVerified: false,
+      });
+    }
+
+    if (faceCount > 1) {
+      return buildRejectionResult({
+        reason: `Multiple faces (${faceCount}) were detected. Please upload a solo photograph showing only the student's face.`,
+        flags: ['multiple_faces'],
+        width,
+        height,
+        blurScore: globalQuality.blurScore,
+        brightnessScore: globalQuality.brightnessScore,
+        faceCount,
+        confidenceScore: 0,
+        faceDetectorAvailable: true,
+        backendVerified: false,
+      });
+    }
+
+    faceLandmarks = faces[0];
+    const matrix = faceResult.facialTransformationMatrixes?.[0]?.data;
+    headPose = estimateHeadPoseDegrees(matrix);
+
+    // Check head pose (reject side profiles and steeply turned/tilted faces)
+    if (headPose) {
+      if (Math.abs(headPose.yaw) > 24) {
+        return buildRejectionResult({
+          reason:
+            'Side profile or turned head detected. Please face the camera straight on so both eyes, nose, mouth, and chin are visible.',
+          flags: ['side_profile'],
+          width,
+          height,
+          blurScore: globalQuality.blurScore,
+          brightnessScore: globalQuality.brightnessScore,
+          faceCount: 1,
+          confidenceScore: 0,
+          faceDetectorAvailable: true,
+          backendVerified: false,
+        });
+      }
+      if (Math.abs(headPose.pitch) > 24 || Math.abs(headPose.roll) > 25) {
+        return buildRejectionResult({
+          reason:
+            'Your head is tilted too far. Please hold the camera straight at eye level and upload a front-facing photograph.',
+          flags: ['side_profile'],
+          width,
+          height,
+          blurScore: globalQuality.blurScore,
+          brightnessScore: globalQuality.brightnessScore,
+          faceCount: 1,
+          confidenceScore: 0,
+          faceDetectorAvailable: true,
+          backendVerified: false,
+        });
+      }
+    }
+
+    // Check key facial landmarks completeness & frame boundaries (no partial/cropped faces)
+    const bounds = getLandmarkBounds(faceLandmarks);
+    const faceAreaRatio = bounds.width * bounds.height;
+    if (faceAreaRatio < 0.04) {
+      return buildRejectionResult({
+        reason:
+          'Your face appears too small or far away. Please upload a closer head-and-shoulders photograph.',
+        flags: ['face_too_small'],
+        width,
+        height,
+        blurScore: globalQuality.blurScore,
+        brightnessScore: globalQuality.brightnessScore,
+        faceCount: 1,
+        confidenceScore: 0,
+        faceDetectorAvailable: true,
+        backendVerified: false,
+      });
+    }
+
+    const requiredLandmarks = [
+      faceLandmarks[FACE_KEY_INDICES.forehead],
+      faceLandmarks[FACE_KEY_INDICES.chin],
+      faceLandmarks[FACE_KEY_INDICES.leftCheek],
+      faceLandmarks[FACE_KEY_INDICES.rightCheek],
+      faceLandmarks[FACE_KEY_INDICES.leftEyeOuter],
+      faceLandmarks[FACE_KEY_INDICES.rightEyeOuter],
+      faceLandmarks[FACE_KEY_INDICES.noseTip],
+      faceLandmarks[FACE_KEY_INDICES.upperLip],
+      faceLandmarks[FACE_KEY_INDICES.lowerLip],
+    ];
+    const anyOutsideFrame = requiredLandmarks.some(
+      (pt) => !pt || pt.x < 0.015 || pt.x > 0.985 || pt.y < 0.015 || pt.y > 0.985
+    );
+    if (anyOutsideFrame) {
+      return buildRejectionResult({
+        reason:
+          'Partial or cropped face detected. Ensure your entire face — forehead, both eyes, nose, mouth, and chin — fits comfortably inside the photo.',
+        flags: ['face_cropped'],
+        width,
+        height,
+        blurScore: globalQuality.blurScore,
+        brightnessScore: globalQuality.brightnessScore,
+        faceCount: 1,
+        confidenceScore: 0,
+        faceDetectorAvailable: true,
+        backendVerified: false,
+      });
+    }
+
+    // Measure blur specifically across the detected face region
+    const faceRegionPx = {
+      x: bounds.minX * canvas.width,
+      y: bounds.minY * canvas.height,
+      width: bounds.width * canvas.width,
+      height: bounds.height * canvas.height,
+    };
+    const faceQuality = computeSharpnessAndBrightness(canvas, faceRegionPx);
+
+    if (faceQuality.blurScore < 32 && globalQuality.blurScore < 40) {
+      return buildRejectionResult({
+        reason:
+          'The student face appears heavily blurred or out of focus. Please upload a sharp, clear photograph.',
+        flags: ['excessive_blur'],
+        width,
+        height,
+        blurScore: faceQuality.blurScore,
+        brightnessScore: faceQuality.brightnessScore,
+        faceCount: 1,
+        confidenceScore: 0,
+        faceDetectorAvailable: true,
+        backendVerified: false,
+      });
+    }
+
+    if (faceQuality.brightnessScore < 34) {
+      return buildRejectionResult({
+        reason:
+          'The face area is too dark to verify clearly. Please take a photo with bright, even lighting on your face.',
+        flags: ['too_dark'],
+        width,
+        height,
+        blurScore: faceQuality.blurScore,
+        brightnessScore: faceQuality.brightnessScore,
+        faceCount: 1,
+        confidenceScore: 0,
+        faceDetectorAvailable: true,
+        backendVerified: false,
+      });
+    }
+
+    // Detect hands overlapping the face using MediaPipe HandLandmarker (21 landmarks per hand)
+    try {
+      const handLandmarker = await getHandLandmarker();
+      const handResult = handLandmarker.detect(canvas);
+      handLandmarks = Array.isArray(handResult?.landmarks) ? handResult.landmarks : [];
+      const coveredParts = detectHandCoveringFace(handLandmarks, faceLandmarks);
+      if (coveredParts.length > 0) {
+        return buildRejectionResult({
+          reason: `A hand appears to be covering your ${coveredParts.join(', ')}. Please lower your hand and upload a clear front-facing photograph with your complete face uncovered.`,
+          flags: ['hand_covering_face'],
+          width,
+          height,
+          blurScore: faceQuality.blurScore,
+          brightnessScore: faceQuality.brightnessScore,
+          faceCount: 1,
+          confidenceScore: 0,
+          faceDetectorAvailable: true,
+          backendVerified: false,
+        });
+      }
+    } catch {
+      // HandLandmarker init failure is still caught by the backend occlusion classifier below
+    }
   } catch {
+    faceDetectorAvailable = false;
+  }
+
+  // Layer 2: Strict backend occlusion & full-face visibility classifier
+  let backendVerdict: BackendPhotoVerdict;
+  try {
+    backendVerdict = await revalidateStudentPhotoOnBackend(file);
+  } catch (backendErr) {
+    const errMessage =
+      backendErr instanceof Error
+        ? backendErr.message
+        : 'Backend photograph verification is unavailable right now.';
     return buildRejectionResult({
-      reason:
-        'Automatic human face detection could not initialize in this browser right now. Please wait a moment and try uploading your photograph again.',
+      reason: errMessage,
       flags: ['detector_unavailable'],
       width,
       height,
       blurScore: globalQuality.blurScore,
       brightnessScore: globalQuality.brightnessScore,
-      faceCount: -1,
-      confidenceScore: 0,
-      faceDetectorAvailable: false,
-    });
-  }
-
-  const faceCount = detections.length;
-  const bestScore =
-    faceCount > 0
-      ? Math.max(...detections.map((d) => d.categories?.[0]?.score ?? 0))
-      : 0;
-
-  // HARD REJECT: No human face found (rejects product photos, wallpapers, landscapes, animals, etc.)
-  if (faceCount === 0) {
-    return buildRejectionResult({
-      reason:
-        'No clear human face was detected in this image. Product photos, wallpapers, landscapes, animals, and unrelated pictures are not accepted. Please upload a clear, front-facing photograph of the student.',
-      flags: ['face_missing'],
-      width,
-      height,
-      blurScore: globalQuality.blurScore,
-      brightnessScore: globalQuality.brightnessScore,
-      faceCount: 0,
-      confidenceScore: 0,
-      faceDetectorAvailable: true,
-    });
-  }
-
-  // HARD REJECT: Multiple faces detected
-  if (faceCount > 1) {
-    return buildRejectionResult({
-      reason:
-        `Multiple faces (${faceCount}) were detected. Please upload a clear solo photograph showing only the student's face.`,
-      flags: ['multiple_faces'],
-      width,
-      height,
-      blurScore: globalQuality.blurScore,
-      brightnessScore: globalQuality.brightnessScore,
       faceCount,
-      confidenceScore: bestScore,
-      faceDetectorAvailable: true,
+      confidenceScore: 0,
+      faceDetectorAvailable,
+      backendVerified: false,
     });
   }
 
-  const detection = detections[0];
-  const score = detection.categories?.[0]?.score ?? 0;
-  const box = detection.boundingBox;
-
-  if (!box || box.width <= 0 || box.height <= 0 || score < STRICT_PASS_CONFIDENCE) {
+  if (!backendVerdict.passed || backendVerdict.decision === 'rejected') {
     return buildRejectionResult({
       reason:
-        'The detected face is not clear enough or appears partially obscured/sideways. Please upload a clear, straight, front-facing student photograph without coverings.',
-      flags: ['low_face_confidence'],
+        backendVerdict.rejectionReason ||
+        'Your photograph did not pass full-face visibility checks. Please upload a clear, front-facing photograph with your eyes, nose, mouth, and chin completely uncovered.',
+      flags: (backendVerdict.flags as PhotoCheckFlag[]).length > 0
+        ? (backendVerdict.flags as PhotoCheckFlag[])
+        : ['possible_occlusion'],
       width,
       height,
       blurScore: globalQuality.blurScore,
       brightnessScore: globalQuality.brightnessScore,
-      faceCount: 1,
-      confidenceScore: score,
-      faceDetectorAvailable: true,
+      faceCount: backendVerdict.faceCount,
+      confidenceScore: 0,
+      faceDetectorAvailable,
+      backendVerified: true,
     });
   }
 
-  const faceAreaRatio = (box.width * box.height) / (canvas.width * canvas.height);
-  if (faceAreaRatio < 0.04) {
-    return buildRejectionResult({
-      reason:
-        'The face appears too small or far away in the photo. Please upload a closer head-and-shoulders photograph.',
-      flags: ['face_too_small'],
-      width,
-      height,
-      blurScore: globalQuality.blurScore,
-      brightnessScore: globalQuality.brightnessScore,
-      faceCount: 1,
-      confidenceScore: score,
-      faceDetectorAvailable: true,
-    });
-  }
+  // Non-blocking warnings: send for manual admin review instead of auto-approving
+  const flags: PhotoCheckFlag[] = [...(backendVerdict.flags as PhotoCheckFlag[])];
+  const warnings: string[] = [...backendVerdict.warnings];
 
-  // Reject heavily cropped faces extending far outside canvas boundaries
-  const overlapLeft = Math.max(0, box.originX);
-  const overlapTop = Math.max(0, box.originY);
-  const overlapRight = Math.min(canvas.width, box.originX + box.width);
-  const overlapBottom = Math.min(canvas.height, box.originY + box.height);
-  const visibleArea =
-    Math.max(0, overlapRight - overlapLeft) * Math.max(0, overlapBottom - overlapTop);
-  const visibleRatio = visibleArea / (box.width * box.height);
-  if (visibleRatio < 0.82) {
-    return buildRejectionResult({
-      reason:
-        'Part of the face appears cut off at the edge of the image. Please upload a full, centered front-facing photograph.',
-      flags: ['face_cropped'],
-      width,
-      height,
-      blurScore: globalQuality.blurScore,
-      brightnessScore: globalQuality.brightnessScore,
-      faceCount: 1,
-      confidenceScore: score,
-      faceDetectorAvailable: true,
-    });
-  }
-
-  // Measure sharpness specifically inside the detected face region so sharp backgrounds don't mask blurry faces
-  const faceQuality = computeSharpnessAndBrightness(canvas, {
-    x: overlapLeft,
-    y: overlapTop,
-    width: Math.max(12, overlapRight - overlapLeft),
-    height: Math.max(12, overlapBottom - overlapTop),
-  });
-
-  if (faceQuality.blurScore < 28 && globalQuality.blurScore < 35) {
-    return buildRejectionResult({
-      reason:
-        'The student face appears excessively blurry or out of focus. Please upload a sharp, clear photograph.',
-      flags: ['excessive_blur'],
-      width,
-      height,
-      blurScore: faceQuality.blurScore,
-      brightnessScore: faceQuality.brightnessScore,
-      faceCount: 1,
-      confidenceScore: score,
-      faceDetectorAvailable: true,
-    });
-  }
-
-  if (faceQuality.brightnessScore < 32) {
-    return buildRejectionResult({
-      reason:
-        'The face area is too dark to verify clearly. Please take a photo with bright, even lighting on your face.',
-      flags: ['too_dark'],
-      width,
-      height,
-      blurScore: faceQuality.blurScore,
-      brightnessScore: faceQuality.brightnessScore,
-      faceCount: 1,
-      confidenceScore: score,
-      faceDetectorAvailable: true,
-    });
-  }
-
-  // Non-blocking warnings → passed: true, status: 'flagged' for manual admin review
-  const flags: PhotoCheckFlag[] = [];
-  const warnings: string[] = [];
-
-  if (faceAreaRatio < 0.08) {
-    flags.push('face_too_small');
-    warnings.push('Your face appears slightly small in the frame. A closer headshot is recommended.');
-  }
-
-  const centerX = (box.originX + box.width / 2) / canvas.width;
-  const centerY = (box.originY + box.height / 2) / canvas.height;
-  if (centerX < 0.2 || centerX > 0.8 || centerY < 0.15 || centerY > 0.85) {
-    flags.push('face_off_center');
-    warnings.push('Your face is off-center. Centering your face helps admin verification.');
-  }
-
-  if (faceQuality.blurScore < 55) {
-    flags.push('mild_blur');
-    warnings.push('The photograph is slightly soft/blurry. It will be flagged for manual review.');
-  }
-
-  if (faceQuality.brightnessScore < 52) {
-    flags.push('too_dark');
-    warnings.push('Lighting on your face is somewhat dim. Flagged for manual admin review.');
-  } else if (faceQuality.brightnessScore > 232) {
-    flags.push('too_bright');
-    warnings.push('Lighting on your face is slightly overexposed. Flagged for manual admin review.');
-  }
-
-  if (width < 260 || height < 260) {
-    flags.push('low_resolution');
-    warnings.push('Image resolution is modest. A clearer photo is recommended.');
-  }
-
-  // Check MediaPipe keypoints presence and occlusion heuristics (masks / sunglasses)
-  const keypoints = detection.keypoints || [];
-  const occlusion = inspectFaceOcclusionSignals(canvas, box);
-  if (keypoints.length < 4) {
-    flags.push('possible_occlusion');
-    warnings.push('Some facial landmarks could not be confirmed clearly. Flagged for manual review.');
-  }
-  if (occlusion.possibleSunglasses) {
-    flags.push('possible_sunglasses');
+  if (faceLandmarks) {
+    const bounds = getLandmarkBounds(faceLandmarks);
+    const centerX = (bounds.minX + bounds.maxX) / 2;
+    const centerY = (bounds.minY + bounds.maxY) / 2;
+    if (centerX < 0.2 || centerX > 0.8 || centerY < 0.15 || centerY > 0.85) {
+      flags.push('face_off_center');
+      warnings.push('Your face is slightly off-center. Centering your face helps manual admin review.');
+    }
+    if (globalQuality.blurScore < 55) {
+      flags.push('mild_blur');
+      warnings.push('The photograph is slightly soft. It will be flagged for manual review.');
+    }
+  } else if (!faceDetectorAvailable) {
+    flags.push('manual_review_recommended');
     warnings.push(
-      'The eye region appears unusually dark (possible sunglasses or shadows). If you are wearing sunglasses, please upload a photo without them; otherwise it will be reviewed manually.'
-    );
-  }
-  if (occlusion.possibleMask) {
-    flags.push('possible_mask');
-    warnings.push(
-      'The lower face appears covered or unusually uniform (possible face mask). If you are wearing a mask, please upload an uncovered photo; otherwise it will be reviewed manually.'
+      'Local face mesh could not run in this browser; backend occlusion check passed and the photo is queued for manual admin review.'
     );
   }
 
-  const isFlagged = flags.length > 0;
-  if (isFlagged) {
+  const isFlagged =
+    backendVerdict.status === 'flagged' ||
+    backendVerdict.decision === 'manual_review' ||
+    flags.length > 0;
+
+  if (isFlagged && !flags.includes('manual_review_recommended')) {
     flags.push('manual_review_recommended');
   }
 
   const uniqueFlags = Array.from(new Set(flags));
   const flagCodes = uniqueFlags.join(',').slice(0, 240);
-  const confPct = Math.round(score * 100);
-
-  let summary = '';
-  if (isFlagged) {
-    const labelList = uniqueFlags
-      .filter((f) => f !== 'manual_review_recommended')
-      .map((f) => PHOTO_FLAG_LABELS[f] || f);
-    summary = `Human face detected (${confPct}% confidence), flagged for manual review: ${labelList.join('; ')}. Does not confirm identity.`;
-  } else {
-    summary = `Human face detected (${confPct}% confidence, ${width}×${height}px, sharpness ${faceQuality.blurScore}). Pending manual admin approval (does not confirm identity).`;
-  }
 
   return {
     passed: true,
     status: isFlagged ? 'flagged' : 'pending_review',
     flags: uniqueFlags,
     flagCodes,
-    summary: summary.slice(0, 400),
-    warnings,
+    summary: backendVerdict.summary.slice(0, 400),
+    warnings: Array.from(new Set(warnings)),
     width,
     height,
-    blurScore: faceQuality.blurScore,
-    brightnessScore: faceQuality.brightnessScore,
-    faceCount: 1,
-    confidenceScore: score,
-    faceDetectorAvailable: true,
+    blurScore: globalQuality.blurScore,
+    brightnessScore: globalQuality.brightnessScore,
+    faceCount: Math.max(1, backendVerdict.faceCount),
+    confidenceScore:
+      backendVerdict.confidence === 'high'
+        ? 0.95
+        : backendVerdict.confidence === 'medium'
+        ? 0.7
+        : 0.45,
+    faceDetectorAvailable,
+    backendVerified: true,
   };
 }
 

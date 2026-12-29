@@ -37,6 +37,7 @@ import {
   prepareAdmissionPhotoPayload,
   prepareDemoImagePayload,
 } from './submissionFiles';
+import { revalidateStudentPhotoOnBackend } from './photoVerification';
 import {
   ADMISSION_PHOTO_SCHEME,
   CAMPUS_IMAGE,
@@ -252,7 +253,16 @@ export async function submitAdmissionApplication(input: {
   }
   if (!input.photoCheck || !input.photoCheck.passed || input.photoCheck.status === 'rejected') {
     throw new Error(
-      'Student photograph verification failed. Please upload a clear front-facing photograph containing a visible human face.'
+      'Student photograph verification failed. Please upload a clear front-facing photograph with both eyes, nose, mouth, and chin completely uncovered.'
+    );
+  }
+
+  // Revalidate photograph on the backend before accepting the registration
+  const backendVerdict = await revalidateStudentPhotoOnBackend(input.photoFile);
+  if (!backendVerdict.passed || backendVerdict.decision === 'rejected' || backendVerdict.status === 'rejected') {
+    throw new Error(
+      backendVerdict.rejectionReason ||
+        'Backend photograph verification rejected this image. Please upload a clear front-facing photograph with both eyes, nose, mouth, and chin completely uncovered.'
     );
   }
 
@@ -279,7 +289,20 @@ export async function submitAdmissionApplication(input: {
     : `${cnicDigits}_${input.course.id}`;
   const photoUrl = `${ADMISSION_PHOTO_SCHEME}${admissionId}`;
   const photoStatus: PhotoVerificationStatus =
-    input.photoCheck.status === 'flagged' ? 'flagged' : 'pending_review';
+    backendVerdict.status === 'flagged' || input.photoCheck.status === 'flagged'
+      ? 'flagged'
+      : 'pending_review';
+  const mergedFlags = Array.from(
+    new Set([
+      ...backendVerdict.flags,
+      ...(input.photoCheck.flagCodes || '')
+        .split(',')
+        .map((f) => f.trim())
+        .filter(Boolean),
+    ])
+  )
+    .join(',')
+    .slice(0, 240);
   const payload = {
     registrationType,
     fullName: fullName.slice(0, 120),
@@ -297,8 +320,12 @@ export async function submitAdmissionApplication(input: {
     emergencyContact: emergencyContact.slice(0, 24),
     photoUrl,
     photoStatus,
-    photoFlags: (input.photoCheck?.flagCodes || '').slice(0, 240),
-    photoQualitySummary: (input.photoCheck?.summary || 'Pending manual admin photo review. Does not confirm identity.').slice(0, 400),
+    photoFlags: mergedFlags,
+    photoQualitySummary: (
+      backendVerdict.summary ||
+      input.photoCheck?.summary ||
+      'Pending manual admin photo review. Does not confirm identity.'
+    ).slice(0, 400),
     photoVerificationNote: '',
     photoReuploadRequested: false,
     status: 'pending' as const,
@@ -1227,7 +1254,16 @@ export async function submitFullDemoRegistration(input: {
   }
   if (!input.photoCheck || !input.photoCheck.passed || input.photoCheck.status === 'rejected') {
     throw new Error(
-      'Student photograph verification failed. Please upload a clear front-facing photograph containing a visible human face.'
+      'Student photograph verification failed. Please upload a clear front-facing photograph with both eyes, nose, mouth, and chin completely uncovered.'
+    );
+  }
+
+  // Revalidate photograph on the backend before accepting the demo registration
+  const backendVerdict = await revalidateStudentPhotoOnBackend(input.photoFile);
+  if (!backendVerdict.passed || backendVerdict.decision === 'rejected' || backendVerdict.status === 'rejected') {
+    throw new Error(
+      backendVerdict.rejectionReason ||
+        'Backend photograph verification rejected this image. Please upload a clear front-facing photograph with both eyes, nose, mouth, and chin completely uncovered.'
     );
   }
 
@@ -1249,7 +1285,20 @@ export async function submitFullDemoRegistration(input: {
   const registrationId = `${input.demoClass.id}_${cnicDigits}`;
   const photoUrl = `${DEMO_REG_PHOTO_SCHEME}${registrationId}`;
   const photoStatus: PhotoVerificationStatus =
-    input.photoCheck.status === 'flagged' ? 'flagged' : 'pending_review';
+    backendVerdict.status === 'flagged' || input.photoCheck.status === 'flagged'
+      ? 'flagged'
+      : 'pending_review';
+  const mergedFlags = Array.from(
+    new Set([
+      ...backendVerdict.flags,
+      ...(input.photoCheck.flagCodes || '')
+        .split(',')
+        .map((f) => f.trim())
+        .filter(Boolean),
+    ])
+  )
+    .join(',')
+    .slice(0, 240);
 
   const payload = {
     registrationType: 'demo' as const,
@@ -1272,8 +1321,9 @@ export async function submitFullDemoRegistration(input: {
     emergencyContact: emergencyContact.slice(0, 24),
     photoUrl,
     photoStatus,
-    photoFlags: (input.photoCheck?.flagCodes || '').slice(0, 240),
+    photoFlags: mergedFlags,
     photoQualitySummary: (
+      backendVerdict.summary ||
       input.photoCheck?.summary ||
       'Pending manual admin photo review. Does not confirm identity.'
     ).slice(0, 400),

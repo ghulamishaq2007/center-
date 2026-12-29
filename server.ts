@@ -1,3 +1,4 @@
+import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -321,6 +322,346 @@ function sanitizeFileName(raw: string): string {
     .slice(0, 140);
 }
 
+// Shared server-side Gemini client (API key stays strictly in server process.env)
+let cachedGeminiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  if (!cachedGeminiClient) {
+    cachedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedGeminiClient;
+}
+
+const MAX_STUDENT_PHOTO_VERIFY_BYTES = 5 * 1024 * 1024;
+const PHOTO_VERIFY_WINDOW_MS = 10 * 60 * 1000;
+const PHOTO_VERIFY_MAX_PER_WINDOW = 40;
+const photoVerifyBuckets = new Map<string, number[]>();
+
+function checkPhotoVerifyRateLimit(clientKey: string): boolean {
+  const now = Date.now();
+  const cutoff = now - PHOTO_VERIFY_WINDOW_MS;
+  const recent = (photoVerifyBuckets.get(clientKey) || []).filter((t) => t > cutoff);
+  if (recent.length >= PHOTO_VERIFY_MAX_PER_WINDOW) {
+    photoVerifyBuckets.set(clientKey, recent);
+    return false;
+  }
+  recent.push(now);
+  photoVerifyBuckets.set(clientKey, recent);
+  // Periodically prune stale IP buckets
+  if (photoVerifyBuckets.size > 500) {
+    for (const [k, list] of photoVerifyBuckets.entries()) {
+      const alive = list.filter((t) => t > cutoff);
+      if (alive.length === 0) {
+        photoVerifyBuckets.delete(k);
+      } else {
+        photoVerifyBuckets.set(k, alive);
+      }
+    }
+  }
+  return true;
+}
+
+const PHOTO_VERIFICATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    hasHumanFace: {
+      type: 'boolean',
+      description: 'True only if a real live human face is clearly present (not a drawing, cartoon, doll, statue, bed, product, wallpaper, animal, or blank image).',
+    },
+    faceCount: {
+      type: 'integer',
+      description: 'Exact number of distinct human faces visible in the photograph.',
+    },
+    isNonFaceScene: {
+      type: 'boolean',
+      description: 'True if the photo mainly shows a bed, bedroom, room, furniture, product, food, wallpaper, landscape, animal, screenshot, document, or non-portrait object.',
+    },
+    isFrontFacing: {
+      type: 'boolean',
+      description: 'True only if the face is looking straight toward the camera (not a side profile, not heavily turned left/right or tilted up/down).',
+    },
+    isCompleteFaceVisible: {
+      type: 'boolean',
+      description: 'True only if the full face from forehead/eyebrows down through both cheeks, nose, mouth, and chin is completely inside the frame and not cropped.',
+    },
+    eyesVisible: {
+      type: 'boolean',
+      description: 'True only if BOTH eyes are clearly visible and uncovered (no sunglasses, dark tinted glasses, hands, fingers, hair, eye mask, or glare blocking either eye).',
+    },
+    noseVisible: {
+      type: 'boolean',
+      description: 'True only if the entire nose (bridge, tip, and nostrils area) is clearly visible and uncovered by any hand, fingers, mask, scarf, dupatta, sleeve, phone, or object.',
+    },
+    mouthVisible: {
+      type: 'boolean',
+      description: 'True only if the mouth and lips are clearly visible and uncovered by any hand, fingers, face mask, scarf, dupatta, collar, microphone, phone, or object.',
+    },
+    chinVisible: {
+      type: 'boolean',
+      description: 'True only if the chin and jawline are clearly visible and uncovered and not cropped out.',
+    },
+    handCoveringFace: {
+      type: 'boolean',
+      description: 'True if any hand, fingers, wrist, or arm touches, crosses, blocks, or covers the eyes, nose, mouth, lips, cheeks, or chin.',
+    },
+    hasMaskOrScarf: {
+      type: 'boolean',
+      description: 'True if a surgical mask, cloth face mask, N95, niqab, scarf, dupatta, bandana, muffler, or collar covers any part of the nose, mouth, or chin.',
+    },
+    hasSunglasses: {
+      type: 'boolean',
+      description: 'True if the person is wearing sunglasses, dark shades, or heavily tinted/reflective glasses hiding the eyes.',
+    },
+    isBlurred: {
+      type: 'boolean',
+      description: 'True if the face is heavily blurred, out of focus, pixelated, or shows strong motion blur making facial details unclear.',
+    },
+    detectedIssues: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Short snake_case issue tags for every problem found (e.g., hand_covering_nose, hand_covering_mouth, face_mask, sunglasses, scarf_covering_face, side_profile, partial_face, blurred_face, no_human_face, multiple_faces, bed_or_object_photo, product_image, wallpaper_or_landscape). Empty array if none.',
+    },
+    occludingObject: {
+      type: 'string',
+      description: 'Brief name of any object covering the face (e.g., "hand", "face mask", "sunglasses", "scarf", "phone") or "none".',
+    },
+    confidence: {
+      type: 'string',
+      enum: ['high', 'medium', 'low'],
+      description: 'Confidence in the full-face visibility decision. Use "high" only when unambiguously clear.',
+    },
+    reason: {
+      type: 'string',
+      description: 'One concise plain-English sentence telling the student what was detected and how to fix it (or confirming full face visibility). Never claim identity verification.',
+    },
+  },
+  required: [
+    'hasHumanFace',
+    'faceCount',
+    'isNonFaceScene',
+    'isFrontFacing',
+    'isCompleteFaceVisible',
+    'eyesVisible',
+    'noseVisible',
+    'mouthVisible',
+    'chinVisible',
+    'handCoveringFace',
+    'hasMaskOrScarf',
+    'hasSunglasses',
+    'isBlurred',
+    'detectedIssues',
+    'occludingObject',
+    'confidence',
+    'reason',
+  ],
+} as const;
+
+interface RawOcclusionVerdict {
+  hasHumanFace?: boolean;
+  faceCount?: number;
+  isNonFaceScene?: boolean;
+  isFrontFacing?: boolean;
+  isCompleteFaceVisible?: boolean;
+  eyesVisible?: boolean;
+  noseVisible?: boolean;
+  mouthVisible?: boolean;
+  chinVisible?: boolean;
+  handCoveringFace?: boolean;
+  hasMaskOrScarf?: boolean;
+  hasSunglasses?: boolean;
+  isBlurred?: boolean;
+  detectedIssues?: string[];
+  occludingObject?: string;
+  confidence?: 'high' | 'medium' | 'low';
+  reason?: string;
+}
+
+function buildStrictPhotoVerdict(raw: RawOcclusionVerdict): {
+  passed: boolean;
+  status: 'pending_review' | 'flagged' | 'rejected';
+  decision: 'passed' | 'manual_review' | 'rejected';
+  flags: string[];
+  rejectionReason?: string;
+  warnings: string[];
+  summary: string;
+  faceCount: number;
+  confidence: 'high' | 'medium' | 'low';
+  backendChecked: true;
+} {
+  const faceCount =
+    typeof raw.faceCount === 'number' && Number.isFinite(raw.faceCount)
+      ? Math.max(0, Math.round(raw.faceCount))
+      : raw.hasHumanFace
+      ? 1
+      : 0;
+  const confidence: 'high' | 'medium' | 'low' =
+    raw.confidence === 'high' || raw.confidence === 'medium' || raw.confidence === 'low'
+      ? raw.confidence
+      : 'low';
+
+  const reasons: string[] = [];
+  const flags: string[] = [];
+
+  if (raw.isNonFaceScene || !raw.hasHumanFace || faceCount === 0) {
+    flags.push('face_missing');
+    reasons.push(
+      raw.isNonFaceScene
+        ? 'No valid student portrait detected (object, bed, product, wallpaper, or non-face image rejected).'
+        : 'No real human face was detected in this photograph.'
+    );
+  } else if (faceCount > 1) {
+    flags.push('multiple_faces');
+    reasons.push(`Multiple faces (${faceCount}) detected. Please upload a solo photograph showing only the student.`);
+  } else {
+    if (raw.handCoveringFace) {
+      flags.push('hand_covering_face');
+      const coveredParts: string[] = [];
+      if (!raw.eyesVisible) coveredParts.push('eyes');
+      if (!raw.noseVisible) coveredParts.push('nose');
+      if (!raw.mouthVisible) coveredParts.push('mouth');
+      if (!raw.chinVisible) coveredParts.push('chin');
+      reasons.push(
+        coveredParts.length > 0
+          ? `A hand is covering your ${coveredParts.join(', ')}. Please lower your hand so your entire face is clearly visible.`
+          : 'A hand is blocking part of your face. Please lower your hand and retake the photograph.'
+      );
+    }
+    if (raw.hasMaskOrScarf) {
+      flags.push('mask_or_scarf');
+      reasons.push(
+        'A face mask, scarf, or cloth appears to cover your face. Please remove face coverings so your nose, mouth, and chin are fully visible.'
+      );
+    }
+    if (raw.hasSunglasses) {
+      flags.push('sunglasses');
+      reasons.push(
+        'Sunglasses or dark/tinted glasses detected. Please remove them so both eyes are clearly visible.'
+      );
+    }
+
+    const hiddenFeatures: string[] = [];
+    if (!raw.eyesVisible) {
+      flags.push('eyes_not_visible');
+      hiddenFeatures.push('both eyes');
+    }
+    if (!raw.noseVisible) {
+      flags.push('nose_not_visible');
+      hiddenFeatures.push('nose');
+    }
+    if (!raw.mouthVisible) {
+      flags.push('mouth_not_visible');
+      hiddenFeatures.push('mouth');
+    }
+    if (!raw.chinVisible) {
+      flags.push('chin_not_visible');
+      hiddenFeatures.push('chin');
+    }
+    if (hiddenFeatures.length > 0 && !raw.handCoveringFace && !raw.hasMaskOrScarf && !raw.hasSunglasses) {
+      reasons.push(
+        `Important facial features are not clearly visible (${hiddenFeatures.join(', ')}). Please upload an unobstructed front-facing photograph.`
+      );
+    }
+
+    if (!raw.isFrontFacing) {
+      flags.push('side_profile');
+      reasons.push(
+        'Side profile or heavily turned head detected. Please look straight toward the camera.'
+      );
+    }
+    if (!raw.isCompleteFaceVisible) {
+      flags.push('face_cropped');
+      reasons.push(
+        'Partial or cropped face detected. Make sure your complete face from forehead to chin fits inside the frame.'
+      );
+    }
+    if (raw.isBlurred) {
+      flags.push('excessive_blur');
+      reasons.push(
+        'The photograph is too blurry or out of focus. Please upload a sharp, clear photo of your face.'
+      );
+    }
+  }
+
+  const extraIssues = Array.isArray(raw.detectedIssues)
+    ? raw.detectedIssues
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .map((s) => s.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 40))
+    : [];
+
+  for (const issue of extraIssues) {
+    if (!flags.includes(issue)) {
+      flags.push(issue);
+    }
+  }
+
+  // Strictly reject if any visibility/occlusion/pose/blur/non-face rule failed
+  if (reasons.length > 0) {
+    const uniqueReasons = Array.from(new Set(reasons));
+    const combined =
+      uniqueReasons.join(' ') +
+      (raw.occludingObject && raw.occludingObject.toLowerCase() !== 'none' && !uniqueReasons.join(' ').toLowerCase().includes(raw.occludingObject.toLowerCase())
+        ? ` Detected obstruction: ${raw.occludingObject}.`
+        : '');
+    const rejectionReason = combined.slice(0, 380);
+    return {
+      passed: false,
+      status: 'rejected',
+      decision: 'rejected',
+      flags: Array.from(new Set(flags)).slice(0, 12),
+      rejectionReason,
+      warnings: [rejectionReason],
+      summary: `Rejected: ${rejectionReason} Does not confirm identity.`.slice(0, 400),
+      faceCount,
+      confidence,
+      backendChecked: true,
+    };
+  }
+
+  // No clear failure flags, but model confidence is not high -> send for manual admin review
+  if (confidence !== 'high') {
+    const warning =
+      'Full-face visibility could not be confirmed with high confidence. This photo will be sent for manual administrator review before acceptance.';
+    return {
+      passed: true,
+      status: 'flagged',
+      decision: 'manual_review',
+      flags: Array.from(new Set([...flags, 'manual_review_recommended'])),
+      warnings: [warning],
+      summary:
+        `Flagged for manual review (${confidence} confidence): automated check could not confirm unobstructed full-face visibility. Does not confirm identity.`.slice(
+          0,
+          400
+        ),
+      faceCount,
+      confidence,
+      backendChecked: true,
+    };
+  }
+
+  // All facial landmarks clearly visible & unobstructed with high confidence
+  return {
+    passed: true,
+    status: 'pending_review',
+    decision: 'passed',
+    flags: [],
+    warnings: [],
+    summary:
+      'Backend occlusion check passed: single front-facing human face with eyes, nose, mouth, and chin visible. Pending manual admin approval (does not confirm identity).'.slice(
+        0,
+        400
+      ),
+    faceCount,
+    confidence,
+    backendChecked: true,
+  };
+}
+
 async function createApp() {
   const app = express();
   app.disable('x-powered-by');
@@ -352,6 +693,142 @@ async function createApp() {
       next();
     });
   }
+
+  // Strict backend full-face visibility & occlusion verification (revalidated on submit before Firestore save)
+  app.all('/api/verify-student-photo', (req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      res.status(405).json({ error: 'Method not allowed. Use POST /api/verify-student-photo.' });
+      return;
+    }
+    next();
+  });
+
+  app.post('/api/verify-student-photo', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim();
+    if (!checkPhotoVerifyRateLimit(clientIp)) {
+      res.status(429).json({
+        passed: false,
+        status: 'rejected',
+        decision: 'rejected',
+        error: 'Too many photo verification attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (!contentType.includes('multipart/form-data')) {
+      res.status(400).json({
+        passed: false,
+        status: 'rejected',
+        decision: 'rejected',
+        error: 'Student photograph must be uploaded as multipart/form-data.',
+      });
+      return;
+    }
+
+    upload.single('photo')(req, res, async (err: unknown) => {
+      if (err) {
+        const isTooLarge = err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE';
+        res.status(isTooLarge ? 413 : 400).json({
+          passed: false,
+          status: 'rejected',
+          decision: 'rejected',
+          error: isTooLarge
+            ? 'Student photograph exceeds the allowed size limit (max 5 MB).'
+            : 'Invalid photograph upload request.',
+        });
+        return;
+      }
+
+      const file = req.file;
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        res.status(400).json({
+          passed: false,
+          status: 'rejected',
+          decision: 'rejected',
+          error: 'Please upload a valid JPG, JPEG, or PNG student photograph.',
+        });
+        return;
+      }
+
+      if (file.buffer.length > MAX_STUDENT_PHOTO_VERIFY_BYTES) {
+        res.status(413).json({
+          passed: false,
+          status: 'rejected',
+          decision: 'rejected',
+          error: 'Image size must be 5 MB or smaller.',
+        });
+        return;
+      }
+
+      // Magic-byte validation prevents renamed non-image files from bypassing checks
+      const detected = detectFileType(file.buffer);
+      if (!detected || (detected.ext !== '.jpg' && detected.ext !== '.png')) {
+        res.status(400).json({
+          passed: false,
+          status: 'rejected',
+          decision: 'rejected',
+          error: 'Only valid JPG, JPEG, and PNG image files are accepted.',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          code: 'VERIFIER_UNAVAILABLE',
+          error: 'Backend photo occlusion verifier is temporarily unavailable. Please try again later.',
+        });
+        return;
+      }
+
+      try {
+        const base64Data = file.buffer.toString('base64');
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction:
+            'You are a strict student-ID portrait quality and occlusion inspector. Inspect the uploaded photo VERY carefully for ANY obstruction covering the eyes, nose, mouth, lips, or chin — especially a HAND or fingers covering the nose/mouth, face masks, surgical masks, scarves, dupattas, sunglasses, sleeves, phones, hair, side profiles, partial/cropped faces, blur, or non-face scenes (beds, bedrooms, furniture, products, wallpapers, landscapes, animals, drawings, cartoons). Be STRICT: if a hand or any object covers even part of the nose, mouth, eyes, or chin, set the corresponding visibility boolean to FALSE and set handCoveringFace/hasMaskOrScarf/hasSunglasses accordingly. Never claim to verify a person’s real identity. Return only valid JSON matching the schema.',
+          input: [
+            {
+              type: 'image',
+              mime_type: detected.mime,
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: 'Strictly inspect whether this image is a clear, sharp, front-facing, solo real human face photograph with BOTH eyes, entire nose, mouth/lips, and chin completely uncovered and visible. Reject if ANY hand, finger, mask, scarf, sunglasses, or object covers facial features, if blurred, side profile, partial face, multiple faces, or non-face scene (such as a bed, product, wallpaper, or landscape).',
+            },
+          ],
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: PHOTO_VERIFICATION_SCHEMA,
+          },
+          store: false,
+        });
+
+        const text = interaction.output_text;
+        if (!text) {
+          throw new Error('Empty verification response');
+        }
+        const parsed = JSON.parse(text) as RawOcclusionVerdict;
+        const verdict = buildStrictPhotoVerdict(parsed);
+        res.json(verdict);
+      } catch (verifyErr) {
+        console.error('Photo occlusion verification error:', verifyErr);
+        res.status(502).json({
+          code: 'VERIFIER_FAILED',
+          error: 'Could not complete backend face visibility verification. Please try again.',
+        });
+      }
+    });
+  });
 
   // Always return JSON for unsupported methods on /api/uploads
   app.all('/api/uploads', (req: Request, res: Response, next: NextFunction) => {
