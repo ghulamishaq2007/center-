@@ -68,6 +68,56 @@ export async function fetchPasswordVaultStatus(user: User): Promise<VaultStatusR
   }
 }
 
+export interface PasswordResetBackendStatus {
+  configured: boolean;
+  mode?: 'service_account' | 'adc' | 'unconfigured';
+  missingEnv?: string[];
+  unavailableReason?: string;
+}
+
+export async function fetchPasswordResetBackendStatus(
+  user: User
+): Promise<PasswordResetBackendStatus> {
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch(resolveVaultEndpoint('/api/admin/students/reset-password'), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+    });
+    const data = await parseJsonSafe<{
+      configured?: boolean;
+      mode?: 'service_account' | 'adc' | 'unconfigured';
+      missingEnv?: string[];
+      message?: string;
+      error?: string;
+    }>(res);
+    if (!res.ok || !data) {
+      return {
+        configured: false,
+        unavailableReason:
+          data?.error ||
+          'Firebase Admin password management endpoint (/api/admin/students/reset-password) is not reachable on this host.',
+      };
+    }
+    return {
+      configured: Boolean(data.configured),
+      mode: data.mode,
+      missingEnv: Array.isArray(data.missingEnv) ? data.missingEnv : undefined,
+      unavailableReason: data.configured ? undefined : data.error || data.message,
+    };
+  } catch {
+    return {
+      configured: false,
+      unavailableReason: 'Could not reach the Firebase Admin password management backend.',
+    };
+  }
+}
+
+
 export async function saveInitialPasswordToVault(params: {
   user: User;
   studentId: string;

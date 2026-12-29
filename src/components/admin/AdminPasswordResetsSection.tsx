@@ -129,9 +129,15 @@ export function AdminResetPasswordModal({
       }
 
       if (!response.ok) {
-        if (response.status === 404 || response.status === 501 || contentType.includes('text/html')) {
+        if (response.status === 404 && !payload?.error) {
           setError(
-            'Trusted server-side password update is not enabled yet because Firebase Admin SDK setup is pending project ownership confirmation. No password was changed and no password was saved to Firestore.'
+            'Password management endpoint (/api/admin/students/reset-password) was not found. Please deploy the latest site with netlify/functions/admin-reset-student-password.ts and verify your Netlify environment variables.'
+          );
+          return;
+        }
+        if (contentType.includes('text/html')) {
+          setError(
+            'Received an HTML response instead of the password management API. Confirm that the Netlify Function /api/admin/students/reset-password is deployed correctly.'
           );
           return;
         }
@@ -162,14 +168,7 @@ export function AdminResetPasswordModal({
         });
       }
 
-      // Activity log records student name, ID, admin identity, and timestamp — NEVER the password
-      await logStaffActivity(actor, {
-        action: 'student_password_changed',
-        targetType: 'students',
-        targetId: student.studentId,
-        details: `Updated Firebase Auth password for ${student.fullName} (${student.studentId}) by ${actor?.name || actor?.email || 'Owner Admin'}.`,
-      });
-
+      // Authoritative audit log (without password) is written server-side by Firebase Admin SDK
       onToast(`Password updated successfully for ${student.fullName}.`);
       await onCompleted();
     } catch (err) {

@@ -99,7 +99,7 @@ import {
   updateAdmissionStatus,
 } from '../lib/firestoreService';
 import {
-  fetchPasswordVaultStatus,
+  fetchPasswordResetBackendStatus,
   saveInitialPasswordToVault,
 } from '../lib/passwordVault';
 import { ROLE_META } from '../lib/staffConfig';
@@ -499,9 +499,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       setVaultUnavailableReason(undefined);
       return;
     }
-    const status = await fetchPasswordVaultStatus(user);
+    const status = await fetchPasswordResetBackendStatus(user);
     setVaultConfigured(status.configured);
-    setVaultStudentIds(status.studentIds);
+    setVaultStudentIds([]);
     setVaultUnavailableReason(status.unavailableReason);
   }, [isOwner, user]);
 

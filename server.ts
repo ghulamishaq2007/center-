@@ -1,3 +1,6 @@
+import { cert, getApps, initializeApp as initializeAdminApp, type App as AdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { FieldValue as AdminFieldValue, getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
@@ -14,14 +17,118 @@ const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT) || 3000;
 
-// Load Firebase projectId safely from provisioned config
+// Load Firebase projectId & firestoreDatabaseId safely from provisioned config
 let FIREBASE_PROJECT_ID = '';
+let FIREBASE_DATABASE_ID = '';
 try {
   const cfgRaw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
-  const cfg = JSON.parse(cfgRaw) as { projectId?: string };
-  FIREBASE_PROJECT_ID = cfg.projectId || '';
+  const cfg = JSON.parse(cfgRaw) as { projectId?: string; firestoreDatabaseId?: string };
+  FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || cfg.projectId || '').trim();
+  FIREBASE_DATABASE_ID = (process.env.FIREBASE_DATABASE_ID || cfg.firestoreDatabaseId || '').trim();
 } catch {
-  FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || '';
+  FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  FIREBASE_DATABASE_ID = (process.env.FIREBASE_DATABASE_ID || '').trim();
+}
+
+const ADMIN_APP_NAME = 'leh-express-admin';
+
+function cleanServerEnv(value: string | undefined): string {
+  const trimmed = (value || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getFirebaseAdminMode(): 'service_account' | 'adc' {
+  const email = cleanServerEnv(process.env.FIREBASE_CLIENT_EMAIL);
+  const key = cleanServerEnv(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n');
+  if (FIREBASE_PROJECT_ID && email && key) {
+    return 'service_account';
+  }
+  return 'adc';
+}
+
+function getFirebaseAdminApp(): AdminApp {
+  const existing = getApps().find((a) => a.name === ADMIN_APP_NAME);
+  if (existing) return existing;
+
+  const clientEmail = cleanServerEnv(process.env.FIREBASE_CLIENT_EMAIL);
+  const privateKey = cleanServerEnv(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n');
+
+  if (FIREBASE_PROJECT_ID && clientEmail && privateKey) {
+    return initializeAdminApp(
+      {
+        credential: cert({
+          projectId: FIREBASE_PROJECT_ID,
+          clientEmail,
+          privateKey,
+        }),
+        projectId: FIREBASE_PROJECT_ID,
+      },
+      ADMIN_APP_NAME
+    );
+  }
+
+  return initializeAdminApp(
+    FIREBASE_PROJECT_ID ? { projectId: FIREBASE_PROJECT_ID } : {},
+    ADMIN_APP_NAME
+  );
+}
+
+function getServerAdminFirestore(app: AdminApp) {
+  return FIREBASE_DATABASE_ID && FIREBASE_DATABASE_ID !== '(default)'
+    ? getAdminFirestore(app, FIREBASE_DATABASE_ID)
+    : getAdminFirestore(app);
+}
+
+function formatAdminSdkError(err: unknown): { status: number; code: string; message: string } {
+  const anyErr = err as { code?: string | number; message?: string };
+  const rawCode = String(anyErr?.code || '');
+  const msg = String(anyErr?.message || '');
+  if (msg.includes('Failed to parse private key') || msg.includes('Invalid PEM')) {
+    return {
+      status: 503,
+      code: 'INVALID_PRIVATE_KEY',
+      message:
+        'FIREBASE_PRIVATE_KEY could not be parsed as a valid PEM key. Check your server environment variable formatting.',
+    };
+  }
+  if (
+    rawCode === '7' ||
+    rawCode === 'auth/insufficient-permission' ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('insufficient-permission')
+  ) {
+    return {
+      status: 503,
+      code: 'IAM_PERMISSION_DENIED',
+      message:
+        'Firebase Admin SDK does not have IAM permission on this project. Grant roles/firebaseauth.admin and roles/datastore.user to the server service account (or configure FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY on Netlify).',
+    };
+  }
+  if (rawCode === 'auth/user-not-found') {
+    return {
+      status: 404,
+      code: 'AUTH_USER_NOT_FOUND',
+      message: 'No matching Firebase Authentication account was found for this student.',
+    };
+  }
+  if (rawCode === 'auth/invalid-password' || rawCode === 'auth/weak-password') {
+    return {
+      status: 400,
+      code: 'INVALID_PASSWORD',
+      message: 'The password does not meet Firebase Authentication security requirements.',
+    };
+  }
+  return {
+    status: 500,
+    code: 'SERVER_ERROR',
+    message: 'Could not complete the Firebase Authentication password update. Please check server logs.',
+  };
 }
 
 // Persistent local uploads directory (protected against path traversal)
@@ -975,6 +1082,198 @@ async function createApp() {
       }
     });
     stream.pipe(res);
+  });
+
+  // ---- Owner-Only Student Password Management (Firebase Admin SDK) ----
+  app.get('/api/admin/students/reset-password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isVerifiedOwner(req.firebaseUser)) {
+      res.status(403).json({ error: 'Only the verified Owner/Super Admin can check password management status.' });
+      return;
+    }
+    const mode = getFirebaseAdminMode();
+    try {
+      const adminApp = getFirebaseAdminApp();
+      const adminDb = getServerAdminFirestore(adminApp);
+      await adminDb.collection('publicInfo').doc('institute').get();
+      res.json({ configured: true, mode });
+    } catch (err) {
+      const formatted = formatAdminSdkError(err);
+      res.json({
+        configured: false,
+        mode,
+        error: formatted.message,
+      });
+    }
+  });
+
+  app.post('/api/admin/students/reset-password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isVerifiedOwner(req.firebaseUser)) {
+      res.status(403).json({
+        error: 'Forbidden: Only the verified Owner/Super Admin can manage student passwords.',
+      });
+      return;
+    }
+
+    const rawStudentId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
+    const requestedAuthUid = typeof req.body?.authUid === 'string' ? req.body.authUid.trim() : '';
+    const rawPassword =
+      typeof req.body?.customPassword === 'string'
+        ? req.body.customPassword
+        : typeof req.body?.newPassword === 'string'
+        ? req.body.newPassword
+        : '';
+    const trimmedPassword = rawPassword.trim();
+
+    if (!STUDENT_ID_RE.test(rawStudentId)) {
+      res.status(400).json({ error: 'Invalid Student ID.' });
+      return;
+    }
+    if (trimmedPassword.length < 8 || trimmedPassword.length > 128) {
+      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+      return;
+    }
+    if (!/[A-Za-z]/.test(trimmedPassword) || !/\d/.test(trimmedPassword)) {
+      res.status(400).json({
+        error: 'For better security, include both letters and numbers in the new password.',
+      });
+      return;
+    }
+
+    try {
+      const adminApp = getFirebaseAdminApp();
+      const adminAuth = getAdminAuth(adminApp);
+      const adminDb = getServerAdminFirestore(adminApp);
+
+      let studentDoc = await adminDb.collection('students').doc(rawStudentId).get();
+      if (!studentDoc.exists) {
+        const qSnap = await adminDb
+          .collection('students')
+          .where('studentId', '==', rawStudentId)
+          .limit(1)
+          .get();
+        if (!qSnap.empty) {
+          studentDoc = qSnap.docs[0];
+        }
+      }
+
+      if (!studentDoc.exists) {
+        res.status(404).json({ error: `Student record "${rawStudentId}" was not found.` });
+        return;
+      }
+
+      const studentData = studentDoc.data() || {};
+      let targetUid = typeof studentData.authUid === 'string' ? studentData.authUid.trim() : '';
+      const studentEmail = (
+        typeof studentData.loginEmail === 'string' && studentData.loginEmail.trim()
+          ? studentData.loginEmail
+          : typeof studentData.email === 'string'
+          ? studentData.email
+          : ''
+      )
+        .trim()
+        .toLowerCase();
+
+      if (requestedAuthUid && targetUid && requestedAuthUid !== targetUid) {
+        res.status(400).json({
+          error: 'Student Firebase UID mismatch. Please refresh the student list and try again.',
+        });
+        return;
+      }
+
+      if (!targetUid && studentEmail) {
+        const lookedUp = await adminAuth.getUserByEmail(studentEmail);
+        targetUid = lookedUp.uid;
+      }
+
+      if (!targetUid) {
+        res.status(400).json({
+          error: 'This student does not have a linked Firebase Authentication account UID.',
+        });
+        return;
+      }
+
+      const caller = req.firebaseUser!;
+      const callerEmail = (caller.email || '').trim().toLowerCase();
+
+      if (targetUid === caller.uid) {
+        res.status(403).json({
+          error: 'Cannot change the Owner/Super Admin password through student password management.',
+        });
+        return;
+      }
+
+      const targetUser = await adminAuth.getUser(targetUid);
+      const targetEmail = (targetUser.email || '').trim().toLowerCase();
+      if (targetEmail && targetEmail === OWNER_ADMIN_EMAIL) {
+        res.status(403).json({
+          error: 'Cannot change the Owner/Super Admin password through student password management.',
+        });
+        return;
+      }
+
+      if (targetEmail) {
+        const staffSnap = await adminDb
+          .collection('staff')
+          .where('email', '==', targetEmail)
+          .limit(1)
+          .get();
+        if (!staffSnap.empty) {
+          res.status(403).json({
+            error: 'Cannot change a staff member password through student password management.',
+          });
+          return;
+        }
+      }
+
+      await adminAuth.updateUser(targetUid, { password: trimmedPassword });
+      await adminAuth.revokeRefreshTokens(targetUid);
+
+      const studentFullName =
+        typeof studentData.fullName === 'string' && studentData.fullName.trim()
+          ? studentData.fullName.trim().slice(0, 120)
+          : rawStudentId;
+      const actorName = callerEmail || 'Owner Admin';
+
+      const batch = adminDb.batch();
+      batch.update(studentDoc.ref, {
+        authUid: targetUid,
+        mustChangePassword: false,
+        passwordResetAt: AdminFieldValue.serverTimestamp(),
+        passwordResetBy: caller.uid,
+        updatedAt: AdminFieldValue.serverTimestamp(),
+      });
+
+      const logId = `log_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      batch.set(adminDb.collection('staffAuditLogs').doc(logId), {
+        actorUid: caller.uid,
+        actorEmail: callerEmail.slice(0, 160),
+        actorName: actorName.slice(0, 120),
+        actorRole: 'owner',
+        action: 'student_password_changed',
+        targetType: 'students',
+        targetId: rawStudentId,
+        details: `Updated Firebase Auth password for ${studentFullName} (${rawStudentId}) by ${actorName}.`,
+        createdAt: AdminFieldValue.serverTimestamp(),
+      });
+      await batch.commit();
+
+      res.json({
+        updated: true,
+        studentId: rawStudentId,
+        studentName: studentFullName,
+        authUid: targetUid,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error(
+        'Student password update failed:',
+        (err as { code?: string })?.code || 'unknown_error'
+      );
+      const formatted = formatAdminSdkError(err);
+      res.status(formatted.status).json({ code: formatted.code, error: formatted.message });
+    }
   });
 
   // ---- Encrypted Owner-Only Student Password Vault ----

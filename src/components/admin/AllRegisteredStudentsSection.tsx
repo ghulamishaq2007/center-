@@ -273,7 +273,7 @@ export function AllRegisteredStudentsSection({
       <div className="flex items-start gap-2.5 px-4 py-3 bg-blue-50/70 border border-blue-200 rounded-xl text-xs text-blue-900">
         <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8]" />
         <p>
-          CNIC / B-Form numbers are masked by default and student pictures are restricted to authorized admins. Only the verified Owner Admin can reveal or copy vaulted initial passwords after re-authentication. Entries are encrypted on the server (AES-256-GCM) and removed automatically if a student changes their password. Existing passwords created before the vault was enabled cannot be retrieved from Firebase and show &ldquo;Password not available&rdquo;.
+          CNIC / B-Form numbers are masked by default and student pictures are restricted to authorized admins. Only the verified Owner/Super Admin can set or update student passwords directly in Firebase Authentication using <strong>Manage Password</strong>. Passwords are never stored in Firestore, Reports, or activity logs.
         </p>
       </div>
 
@@ -281,9 +281,9 @@ export function AllRegisteredStudentsSection({
         <div className="flex items-start gap-2.5 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
           <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
           <p>
-            <strong>Encrypted Password Vault Setup Pending:</strong>{' '}
+            <strong>Firebase Admin SDK Setup Incomplete:</strong>{' '}
             {vaultUnavailableReason ||
-              'Set PASSWORD_VAULT_KEY (minimum 32 random characters) in your server environment secrets and restart the server to begin encrypting initial passwords for newly created student accounts.'}
+              'Verify that FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY are configured in Netlify Environment Variables (or IAM permissions are granted on the preview service account) and redeploy.'}
           </p>
         </div>
       )}
@@ -326,7 +326,6 @@ export function AllRegisteredStudentsSection({
                   <th className="px-4 py-3 font-medium">WhatsApp</th>
                   <th className="px-4 py-3 font-medium">Enrolled Course</th>
                   <th className="px-4 py-3 font-medium">Registered</th>
-                  <th className="px-4 py-3 font-medium">Initial Password</th>
                   <th className="px-4 py-3 font-medium">Status</th>
                   <th className="px-4 py-3 font-medium text-right">Actions</th>
                 </tr>
@@ -413,62 +412,6 @@ export function AllRegisteredStudentsSection({
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 whitespace-nowrap">
                         {s.admissionDate || '—'}
-                      </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {!isOwner ? (
-                          <span className="inline-flex items-center gap-1 text-xs text-slate-400">
-                            <Lock className="w-3 h-3" />
-                            Owner only
-                          </span>
-                        ) : hasVaultEntry ? (
-                          <div className="flex flex-col items-start gap-1.5">
-                            <span className="font-mono text-xs text-[#0B192C] bg-slate-100 border border-slate-200 rounded px-2 py-0.5 select-all">
-                              {isPwdShown ? revealedPwd : '••••••••'}
-                            </span>
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={isVaultBusy}
-                                onClick={() => void handleVaultAction(s, 'show')}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#0B192C] bg-white hover:bg-slate-100 border border-slate-200 rounded disabled:opacity-50"
-                              >
-                                {isPwdShown ? (
-                                  <>
-                                    <EyeOff className="w-3 h-3" />
-                                    Hide Password
-                                  </>
-                                ) : (
-                                  <>
-                                    <Eye className="w-3 h-3" />
-                                    {isVaultBusy ? 'Verifying...' : 'Show Password'}
-                                  </>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isVaultBusy}
-                                onClick={() => void handleVaultAction(s, 'copy')}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-50"
-                              >
-                                {copiedId === s.studentId ? (
-                                  <>
-                                    <Check className="w-3 h-3" />
-                                    Copied
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="w-3 h-3" />
-                                    Copy Password
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-500 italic">
-                            Password not available
-                          </span>
-                        )}
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
                         <span
