@@ -1,13 +1,30 @@
 import type { Context } from '@netlify/functions';
 import crypto from 'node:crypto';
-import { cert, getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import type { App } from 'firebase-admin/app';
 
 const STUDENT_ID_RE = /^[a-zA-Z0-9_\-]{3,32}$/;
 const DEFAULT_OWNER_EMAIL = 'g.ishaq2007@gmail.com';
 const DEFAULT_DATABASE_ID = 'ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba';
 const ADMIN_APP_NAME = 'leh-netlify-admin';
+
+interface AdminSdkModules {
+  app: typeof import('firebase-admin/app');
+  auth: typeof import('firebase-admin/auth');
+  firestore: typeof import('firebase-admin/firestore');
+}
+
+let cachedModules: AdminSdkModules | null = null;
+
+async function loadAdminSdk(): Promise<AdminSdkModules> {
+  if (cachedModules) return cachedModules;
+  const [app, auth, firestore] = await Promise.all([
+    import('firebase-admin/app'),
+    import('firebase-admin/auth'),
+    import('firebase-admin/firestore'),
+  ]);
+  cachedModules = { app, auth, firestore };
+  return cachedModules;
+}
 
 function cleanEnvValue(value: string | undefined): string {
   const trimmed = (value || '').trim();
@@ -21,7 +38,11 @@ function cleanEnvValue(value: string | undefined): string {
 }
 
 function normalizePrivateKey(raw: string | undefined): string {
-  return cleanEnvValue(raw).replace(/\\n/g, '\n');
+  return cleanEnvValue(raw)
+    .replace(/\\\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
 }
 
 function getMissingEnvVars(): string[] {
@@ -32,8 +53,8 @@ function getMissingEnvVars(): string[] {
   return missing;
 }
 
-function getAdminApp(): App {
-  const existing = getApps().find((a) => a.name === ADMIN_APP_NAME);
+async function getAdminApp(sdk: AdminSdkModules): Promise<App> {
+  const existing = sdk.app.getApps().find((a) => a.name === ADMIN_APP_NAME);
   if (existing) return existing;
 
   const projectId = cleanEnvValue(process.env.FIREBASE_PROJECT_ID);
@@ -44,9 +65,9 @@ function getAdminApp(): App {
     throw new Error(`MISSING_ENV:${getMissingEnvVars().join(',')}`);
   }
 
-  return initializeApp(
+  return sdk.app.initializeApp(
     {
-      credential: cert({
+      credential: sdk.app.cert({
         projectId,
         clientEmail,
         privateKey,
@@ -105,7 +126,25 @@ function formatAdminError(err: unknown): { status: number; message: string; code
       message: `Firebase Admin SDK is missing server environment variable(s): ${vars}. Configure them in Netlify Site Configuration → Environment Variables and redeploy.`,
     };
   }
-  if (msg.includes('Failed to parse private key') || msg.includes('Invalid PEM')) {
+  if (
+    rawCode === 'ERR_MODULE_NOT_FOUND' ||
+    rawCode === 'MODULE_NOT_FOUND' ||
+    rawCode === 'ERR_REQUIRE_ESM' ||
+    msg.includes('Cannot find module') ||
+    msg.includes('Cannot find package')
+  ) {
+    return {
+      status: 503,
+      code: 'RUNTIME_MODULE_ERROR',
+      message: `Netlify Function could not load a required server dependency (Node ${process.version}). Trigger a clean redeploy (Clear cache and deploy site) with NODE_VERSION=22.`,
+    };
+  }
+  if (
+    msg.includes('Failed to parse private key') ||
+    msg.includes('Invalid PEM') ||
+    msg.includes('DECODER routines') ||
+    rawCode === 'ERR_OSSL_UNSUPPORTED'
+  ) {
     return {
       status: 503,
       code: 'INVALID_PRIVATE_KEY',
@@ -126,6 +165,14 @@ function formatAdminError(err: unknown): { status: number; message: string; code
         'Firebase Admin service account does not have required permissions. Grant roles/firebaseauth.admin and roles/datastore.user in Google Cloud IAM.',
     };
   }
+  if (rawCode === '5' || msg.includes('NOT_FOUND')) {
+    return {
+      status: 503,
+      code: 'DATABASE_NOT_FOUND',
+      message:
+        'Configured Firestore database ID was not found. Verify FIREBASE_DATABASE_ID in Netlify Environment Variables (expected ai-studio-256e093d-b19f-4aed-93a2-c424213bd7ba).',
+    };
+  }
   if (rawCode === 'auth/user-not-found') {
     return {
       status: 404,
@@ -142,38 +189,13 @@ function formatAdminError(err: unknown): { status: number; message: string; code
   }
   return {
     status: 500,
-    code: 'SERVER_ERROR',
-    message: 'Could not update the student password due to a server error. Please check Netlify function logs.',
+    code: rawCode || 'SERVER_ERROR',
+    message:
+      'Could not update the student password due to a server error. Please check Netlify function logs for admin-reset-student-password.',
   };
 }
 
-async function verifyOwnerCaller(req: Request) {
-  const authHeader = req.headers.get('authorization') || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    return { ok: false as const, status: 401, error: 'Authentication required. Please sign in as the Owner/Super Admin.' };
-  }
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    return { ok: false as const, status: 401, error: 'Missing authentication token.' };
-  }
-
-  const app = getAdminApp();
-  const decoded = await getAuth(app).verifyIdToken(token);
-  const callerEmail = (decoded.email || '').trim().toLowerCase();
-  const ownerEmail = getOwnerEmail();
-
-  if (decoded.email_verified !== true || !callerEmail || callerEmail !== ownerEmail) {
-    return {
-      ok: false as const,
-      status: 403,
-      error: 'Forbidden: Only the verified Owner/Super Admin can manage student passwords.',
-    };
-  }
-
-  return { ok: true as const, app, decoded, callerEmail };
-}
-
-export default async (req: Request, _context: Context): Promise<Response> => {
+async function handleRequest(req: Request, _context: Context): Promise<Response> {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(req) });
   }
@@ -184,7 +206,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     });
   }
 
-  // Check required Netlify environment variables BEFORE initializing Admin SDK
+  // Check required Netlify environment variables BEFORE loading/initializing Admin SDK
   const missing = getMissingEnvVars();
   if (missing.length > 0) {
     if (req.method === 'GET') {
@@ -201,37 +223,64 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     });
   }
 
-  let authResult: Awaited<ReturnType<typeof verifyOwnerCaller>>;
+  // Load Firebase Admin SDK lazily so any module/runtime issue returns JSON instead of HTTP 502
+  let sdk: AdminSdkModules;
   try {
-    authResult = await verifyOwnerCaller(req);
+    sdk = await loadAdminSdk();
   } catch (err) {
-    const anyErr = err as { code?: string };
-    if (anyErr?.code?.startsWith?.('auth/')) {
-      return jsonResponse(req, 401, { error: 'Invalid or expired authentication session. Please sign in again.' });
-    }
-    console.error('Admin SDK init/auth error:', err);
+    console.error('Admin SDK module load error:', (err as { code?: string })?.code || 'load_failed');
     const formatted = formatAdminError(err);
     return jsonResponse(req, formatted.status, { code: formatted.code, error: formatted.message });
   }
 
-  if (!authResult.ok) {
-    return jsonResponse(req, authResult.status, { error: authResult.error });
+  // Verify Owner/Super Admin Firebase ID token
+  const authHeader = req.headers.get('authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return jsonResponse(req, 401, {
+      error: 'Authentication required. Please sign in as the Owner/Super Admin.',
+    });
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return jsonResponse(req, 401, { error: 'Missing authentication token.' });
   }
 
-  const { app, decoded, callerEmail } = authResult;
+  let app: App;
+  let decoded: import('firebase-admin/auth').DecodedIdToken;
+  let callerEmail: string;
+  try {
+    app = await getAdminApp(sdk);
+    decoded = await sdk.auth.getAuth(app).verifyIdToken(token);
+    callerEmail = (decoded.email || '').trim().toLowerCase();
+  } catch (err) {
+    const anyErr = err as { code?: string };
+    if (anyErr?.code?.startsWith?.('auth/')) {
+      return jsonResponse(req, 401, {
+        error: 'Invalid or expired authentication session. Please sign in again.',
+      });
+    }
+    console.error('Admin SDK init/auth error:', anyErr?.code || 'init_failed');
+    const formatted = formatAdminError(err);
+    return jsonResponse(req, formatted.status, { code: formatted.code, error: formatted.message });
+  }
+
+  if (decoded.email_verified !== true || !callerEmail || callerEmail !== getOwnerEmail()) {
+    return jsonResponse(req, 403, {
+      error: 'Forbidden: Only the verified Owner/Super Admin can manage student passwords.',
+    });
+  }
 
   // Owner-only backend readiness check
   if (req.method === 'GET') {
     try {
-      const db = getFirestore(app, getDatabaseId());
-      // Lightweight single-doc metadata check confirming IAM datastore access
+      const db = sdk.firestore.getFirestore(app, getDatabaseId());
       await db.collection('publicInfo').doc('institute').get();
       return jsonResponse(req, 200, {
         configured: true,
         mode: 'service_account',
       });
     } catch (err) {
-      console.error('Admin SDK status check error:', err);
+      console.error('Admin SDK status check error:', (err as { code?: string })?.code || 'status_failed');
       const formatted = formatAdminError(err);
       return jsonResponse(req, 200, {
         configured: false,
@@ -272,8 +321,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   }
 
   try {
-    const adminAuth = getAuth(app);
-    const db = getFirestore(app, getDatabaseId());
+    const adminAuth = sdk.auth.getAuth(app);
+    const db = sdk.firestore.getFirestore(app, getDatabaseId());
 
     // Look up student strictly in Firestore (never trust a client-supplied UID alone)
     let studentDoc = await db.collection('students').doc(rawStudentId).get();
@@ -367,9 +416,9 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     batch.update(studentDoc.ref, {
       authUid: targetUid,
       mustChangePassword: false,
-      passwordResetAt: FieldValue.serverTimestamp(),
+      passwordResetAt: sdk.firestore.FieldValue.serverTimestamp(),
       passwordResetBy: decoded.uid,
-      updatedAt: FieldValue.serverTimestamp(),
+      updatedAt: sdk.firestore.FieldValue.serverTimestamp(),
     });
 
     const logId = `log_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -382,7 +431,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       targetType: 'students',
       targetId: rawStudentId,
       details: `Updated Firebase Auth password for ${studentFullName} (${rawStudentId}) by ${actorName}.`,
-      createdAt: FieldValue.serverTimestamp(),
+      createdAt: sdk.firestore.FieldValue.serverTimestamp(),
     });
     await batch.commit();
 
@@ -396,6 +445,17 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   } catch (err) {
     // Never log passwords or private keys
     console.error('Student password update failed:', (err as { code?: string })?.code || 'unknown_error');
+    const formatted = formatAdminError(err);
+    return jsonResponse(req, formatted.status, { code: formatted.code, error: formatted.message });
+  }
+}
+
+export default async (req: Request, context: Context): Promise<Response> => {
+  try {
+    return await handleRequest(req, context);
+  } catch (err) {
+    // Final safety net so Netlify always returns structured JSON instead of an opaque 502
+    console.error('Unhandled password function error:', (err as { code?: string })?.code || 'unexpected_error');
     const formatted = formatAdminError(err);
     return jsonResponse(req, formatted.status, { code: formatted.code, error: formatted.message });
   }

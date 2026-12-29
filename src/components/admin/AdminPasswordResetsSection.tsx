@@ -141,6 +141,12 @@ export function AdminResetPasswordModal({
           );
           return;
         }
+        if (response.status === 502 && !payload?.error) {
+          setError(
+            'The Netlify password function failed to start or respond (HTTP 502). Ensure NODE_VERSION=22 is set, trigger "Clear cache and deploy site" on Netlify, and check the admin-reset-student-password function logs.'
+          );
+          return;
+        }
         setError(payload?.error || `Password update failed (HTTP ${response.status}).`);
         return;
       }
