@@ -20,6 +20,8 @@ export interface InstituteSettings {
   contactEmail: string;
   address?: string;
   studentIdPrefix?: string;
+  minAge?: number;
+  maxAge?: number;
   updatedAt?: unknown;
 }
 
@@ -30,6 +32,8 @@ export interface PublicInfo {
   contactEmail: string;
   address?: string;
   supportHours?: string;
+  minAge?: number;
+  maxAge?: number;
   updatedAt?: unknown;
 }
 
@@ -85,6 +89,10 @@ export interface Student {
   scholarshipNote?: string;
   netMonthlyFee: number;
   photoUrl?: string;
+  dateOfBirth?: string;
+  age?: number;
+  whatsappNumber?: string;
+  registrationType?: RegistrationType;
   status: 'active' | 'inactive';
   deactivatedReason?: string;
   deactivatedAt?: unknown;
@@ -302,20 +310,38 @@ export interface StaffAuditLog {
 }
 
 export type AdmissionStatus = 'pending' | 'contacted' | 'approved' | 'rejected' | 'archived';
+export type RegistrationType = 'course' | 'demo';
+export type PhotoVerificationStatus =
+  | 'pending_review'
+  | 'flagged'
+  | 'approved'
+  | 'rejected'
+  | 'reupload_requested';
 
 export interface AdmissionApplication {
   id: string;
+  registrationType?: RegistrationType;
   fullName: string;
   fatherName: string;
   cnic: string;
   cnicDigits: string;
   whatsappNumber: string;
+  dateOfBirth?: string;
+  age?: number;
   courseId: string;
   courseName: string;
   courseFee: number;
   education: string;
   address?: string;
+  emergencyContact?: string;
   photoUrl?: string;
+  photoStatus?: PhotoVerificationStatus;
+  photoFlags?: string;
+  photoQualitySummary?: string;
+  photoVerificationNote?: string;
+  photoReuploadRequested?: boolean;
+  photoReviewedBy?: string;
+  photoReviewedAt?: unknown;
   status: AdmissionStatus;
   adminNote?: string;
   convertedStudentId?: string;
@@ -340,12 +366,36 @@ export interface DemoClass {
 
 export interface DemoRegistration {
   id: string;
+  registrationType?: 'demo';
   demoClassId: string;
   courseName: string;
+  demoDate?: string;
+  startTime?: string;
+  endTime?: string;
   studentName: string;
+  fullName?: string;
+  fatherName?: string;
+  cnic?: string;
+  cnicDigits?: string;
   whatsappNumber: string;
   whatsappDigits: string;
+  dateOfBirth?: string;
+  age?: number;
+  education?: string;
+  address?: string;
+  emergencyContact?: string;
+  photoUrl?: string;
+  photoStatus?: PhotoVerificationStatus;
+  photoFlags?: string;
+  photoQualitySummary?: string;
+  photoVerificationNote?: string;
+  photoReuploadRequested?: boolean;
+  photoReviewedBy?: string;
+  photoReviewedAt?: unknown;
+  status?: AdmissionStatus;
+  adminNote?: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type AppRoute = 'home' | 'demo-classes' | 'student-login' | 'admin-login' | 'student-dashboard' | 'admin-dashboard';

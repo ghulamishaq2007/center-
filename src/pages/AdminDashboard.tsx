@@ -5,6 +5,7 @@ import {
   BookOpen,
   CalendarCheck,
   CheckCircle2,
+  ClipboardCheck,
   ClipboardList,
   CreditCard,
   Download,
@@ -77,6 +78,7 @@ import { AdmissionsSection } from '../components/admin/AdmissionsSection';
 import { AllRegisteredStudentsSection } from '../components/admin/AllRegisteredStudentsSection';
 import { ConfirmActionModal } from '../components/admin/ConfirmActionModal';
 import { DemoClassesSection } from '../components/admin/DemoClassesSection';
+import { DemoRegistrationsSection } from '../components/admin/DemoRegistrationsSection';
 import { StaffManagementSection } from '../components/admin/StaffManagementSection';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -140,10 +142,16 @@ import {
   isValidStudentPhotoUrl,
   isValidSubmissionFileUrl,
 } from '../lib/utils';
+import {
+  calculateAgeFromDob,
+  formatDobDisplay,
+  resolveDisplayAge,
+} from '../lib/validation';
 
 type AdminSection =
   | 'dashboard'
   | 'admissions'
+  | 'demo-registrations'
   | 'students'
   | 'all-registered-students'
   | 'add-student'
@@ -163,6 +171,7 @@ type AdminSection =
 const ADMIN_NAV: Array<{ id: AdminSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'admissions', label: 'Admissions', icon: ClipboardList },
+  { id: 'demo-registrations', label: 'Demo Registrations', icon: ClipboardCheck },
   { id: 'students', label: 'Student Management', icon: Users },
   { id: 'all-registered-students', label: 'All Registered Students', icon: UserCheck },
   { id: 'add-student', label: 'Add Student', icon: UserPlus },
@@ -225,6 +234,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     fatherName: '',
     cnic: '',
     phone: '',
+    dateOfBirth: '',
+    registrationType: 'course' as 'course' | 'demo',
     loginEmail: '',
     courseId: '',
     batchId: '',
@@ -339,6 +350,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           return true;
         case 'admissions':
           return canSeeStudents || canAddStudents;
+        case 'demo-registrations':
+          return canSeeStudents || canAddStudents || canManageBatches;
         case 'students':
         case 'all-registered-students':
           return canSeeStudents;
@@ -507,6 +520,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     setAttDraft(draft);
   }, [attDate, attendance]);
 
+  const courseAdmissions = useMemo(
+    () => admissions.filter((a) => (a.registrationType || 'course') === 'course'),
+    [admissions]
+  );
+
+  const demoAdmissions = useMemo(
+    () => admissions.filter((a) => a.registrationType === 'demo'),
+    [admissions]
+  );
+
   // Dashboard statistics
   const stats = useMemo(() => {
     const today = currentDateKey();
@@ -520,7 +543,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     const collectedFee = monthFees.reduce((acc, f) => acc + f.approvedPaid, 0);
     const outstandingFee = monthFees.reduce((acc, f) => acc + f.remainingFee, 0);
     const pendingPayments = payments.filter((p) => p.status === 'under_review').length;
-    const pendingAdmissions = admissions.filter((a) => a.status === 'pending').length;
+    const pendingAdmissions = courseAdmissions.filter((a) => a.status === 'pending').length;
 
     return {
       totalStudents: students.length,
@@ -534,7 +557,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       pendingPayments,
       pendingAdmissions,
     };
-  }, [students, courses, attendance, fees, payments, admissions]);
+  }, [students, courses, attendance, fees, payments, courseAdmissions]);
 
   const feeChartData = useMemo(() => {
     const byMonth = new Map<string, { month: string; Expected: number; Collected: number }>();
@@ -677,6 +700,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         }
       }
 
+      const cleanPhone = newSt.phone.trim().slice(0, 24);
+      const cleanDob = (newSt.dateOfBirth || '').trim();
+      const computedAge = cleanDob ? calculateAgeFromDob(cleanDob) : null;
       const batch = writeBatch(db);
       batch.set(doc(db, 'students', newId), {
         studentId: newId,
@@ -686,7 +712,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         cnic: formatCnic(cnicDigits),
         cnicDigits,
         loginEmail: newSt.loginEmail.trim().toLowerCase().slice(0, 160),
-        phone: newSt.phone.trim().slice(0, 24),
+        phone: cleanPhone,
+        whatsappNumber: cleanPhone,
+        ...(cleanDob ? { dateOfBirth: cleanDob } : {}),
+        ...(computedAge !== null ? { age: computedAge } : {}),
+        registrationType: newSt.registrationType || 'course',
         courseId: selectedCourse?.id || 'general',
         courseName: selectedCourse?.title || 'General Program',
         batchId: selectedBatch?.id || 'batch-1',
@@ -761,6 +791,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         fatherName: '',
         cnic: '',
         phone: '',
+        dateOfBirth: '',
+        registrationType: 'course',
         loginEmail: '',
         courseId: courses[0]?.id || '',
         batchId: '',
@@ -788,10 +820,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     const monthlyFee = Math.max(0, Math.round(Number(editingStudent.monthlyFee) || 0));
     const discount = Math.max(0, Math.round(Number(editingStudent.discount) || 0));
     try {
+      const cleanEditDob = (editingStudent.dateOfBirth || '').trim();
+      const computedEditAge = cleanEditDob ? calculateAgeFromDob(cleanEditDob) : null;
       await updateDoc(doc(db, 'students', editingStudent.id), {
         fullName: editingStudent.fullName.trim().slice(0, 120),
         fatherName: editingStudent.fatherName.trim().slice(0, 120),
         phone: editingStudent.phone.trim().slice(0, 24),
+        whatsappNumber: editingStudent.phone.trim().slice(0, 24),
+        ...(cleanEditDob ? { dateOfBirth: cleanEditDob } : {}),
+        ...(computedEditAge !== null ? { age: computedEditAge } : {}),
         loginEmail: (editingStudent.loginEmail || '').trim().toLowerCase().slice(0, 160),
         courseName: editingStudent.courseName.trim().slice(0, 120),
         batchName: editingStudent.batchName.trim().slice(0, 120),
@@ -1133,6 +1170,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       fatherName: app.fatherName,
       cnic: app.cnic,
       phone: app.whatsappNumber,
+      dateOfBirth: app.dateOfBirth || '',
+      registrationType: app.registrationType || 'course',
       loginEmail: '',
       courseId: app.courseId,
       batchId: batches.find((b) => b.courseId === app.courseId)?.id || '',
@@ -2145,7 +2184,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 2b. ADMISSIONS */}
               {section === 'admissions' && (canSeeStudents || canAddStudents) && (
                 <AdmissionsSection
-                  admissions={admissions}
+                  admissions={courseAdmissions}
                   courses={courses}
                   canManage={canAddStudents || canEditStudents}
                   canAddStudents={canAddStudents}
@@ -2157,6 +2196,20 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   onConvertToStudent={handleConvertAdmissionToStudent}
                 />
               )}
+
+              {/* 2c. DEMO REGISTRATIONS */}
+              {section === 'demo-registrations' &&
+                (canSeeStudents || canAddStudents || canManageBatches) && (
+                  <DemoRegistrationsSection
+                    legacyDemoAdmissions={demoAdmissions}
+                    canManage={canManageBatches || canAddStudents || canEditStudents}
+                    canDelete={canManageBatches || canEditStudents || isOwner}
+                    isOwner={isOwner}
+                    actor={auditActor}
+                    onRefresh={loadAll}
+                    onToast={showToast}
+                  />
+                )}
 
               {/* 3. ADD STUDENT */}
               {section === 'add-student' && canAddStudents && (
@@ -2230,9 +2283,29 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                         required
                         value={newSt.phone}
                         onChange={(e) => setNewSt({ ...newSt, phone: e.target.value })}
-                        placeholder="0300-0000000"
+                        placeholder="03001234567"
                         className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
                       />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-[#0B192C] mb-1">
+                        Date of Birth <span className="text-slate-400 font-normal">(optional)</span>
+                      </label>
+                      <input
+                        type="date"
+                        max={currentDateKey()}
+                        value={newSt.dateOfBirth}
+                        onChange={(e) => setNewSt({ ...newSt, dateOfBirth: e.target.value })}
+                        className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+                      />
+                      {newSt.dateOfBirth && (() => {
+                        const age = calculateAgeFromDob(newSt.dateOfBirth);
+                        return age !== null ? (
+                          <p className="mt-1 text-[11px] font-medium text-emerald-700">
+                            Calculated Age: <span className="font-mono">{age}</span> years
+                          </p>
+                        ) : null;
+                      })()}
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-[#0B192C] mb-1">Course</label>
@@ -3167,12 +3240,22 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Phone</label>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Phone / WhatsApp</label>
                 <input
                   type="text"
                   required
                   value={editingStudent.phone}
                   onChange={(e) => setEditingStudent({ ...editingStudent, phone: e.target.value })}
+                  className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Date of Birth</label>
+                <input
+                  type="date"
+                  max={currentDateKey()}
+                  value={editingStudent.dateOfBirth || ''}
+                  onChange={(e) => setEditingStudent({ ...editingStudent, dateOfBirth: e.target.value })}
                   className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
                 />
               </div>
@@ -3449,13 +3532,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
               <div className="grid grid-cols-2 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs">
                 <div><span className="text-slate-500 block">CNIC / B-Form</span><span className="font-mono font-semibold text-[#0B192C]">{viewingStudent.cnic}</span></div>
-                <div><span className="text-slate-500 block">Phone / WhatsApp</span><span className="font-mono font-semibold text-[#0B192C]">{viewingStudent.phone}</span></div>
+                <div><span className="text-slate-500 block">WhatsApp / Phone</span><span className="font-mono font-semibold text-[#0B192C]">{viewingStudent.whatsappNumber || viewingStudent.phone}</span></div>
+                <div><span className="text-slate-500 block">Date of Birth</span><span className="font-mono text-slate-800">{viewingStudent.dateOfBirth ? formatDobDisplay(viewingStudent.dateOfBirth) : '—'}</span></div>
+                <div><span className="text-slate-500 block">Age</span><span className="font-mono font-semibold text-[#0B192C]">{(() => { const a = resolveDisplayAge(viewingStudent.dateOfBirth, viewingStudent.age); return a !== null ? `${a} years` : '—'; })()}</span></div>
                 <div><span className="text-slate-500 block">Course</span><span className="font-semibold text-[#0B192C]">{viewingStudent.courseName}</span></div>
                 <div><span className="text-slate-500 block">Batch</span><span className="font-semibold text-[#0B192C]">{viewingStudent.batchName}</span></div>
                 <div><span className="text-slate-500 block">Class Timing</span><span className="font-medium text-slate-800">{viewingStudent.classTiming}</span></div>
                 <div><span className="text-slate-500 block">Net Monthly Fee</span><span className="font-mono font-semibold text-[#0B192C]">{formatPKR(viewingStudent.netMonthlyFee)}</span></div>
                 <div><span className="text-slate-500 block">Admission Date</span><span className="font-mono text-slate-800">{viewingStudent.admissionDate}</span></div>
-                <div><span className="text-slate-500 block">Linked Email</span><span className="text-slate-800 truncate block">{viewingStudent.loginEmail || '—'}</span></div>
+                <div><span className="text-slate-500 block">Registration Type</span><span className="text-slate-800">{viewingStudent.registrationType === 'demo' ? 'Demo Class' : 'Course Admission'}</span></div>
+                <div className="col-span-2"><span className="text-slate-500 block">Linked Email</span><span className="text-slate-800 truncate block">{viewingStudent.loginEmail || '—'}</span></div>
               </div>
 
               <div className="grid grid-cols-4 gap-2 text-center">

@@ -45,6 +45,7 @@ import type {
   Payment,
   Student,
 } from '../../lib/types';
+import { DEFAULT_MAX_AGE, DEFAULT_MIN_AGE } from '../../lib/validation';
 import {
   downloadCSV,
   formatFileSize,
@@ -1409,16 +1410,27 @@ export function InstituteSettingsSection({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    const minAge = Math.floor(Number(form.minAge ?? DEFAULT_MIN_AGE));
+    const maxAge = Math.floor(Number(form.maxAge ?? DEFAULT_MAX_AGE));
+    if (!Number.isFinite(minAge) || minAge < 1 || minAge > 120) {
+      onToast('Minimum eligible age must be between 1 and 120.');
+      return;
+    }
+    if (!Number.isFinite(maxAge) || maxAge < minAge || maxAge > 120) {
+      onToast('Maximum eligible age must be between Minimum Age and 120.');
+      return;
+    }
+    const normalizedForm = { ...form, minAge, maxAge };
     setSaving(true);
     try {
-      await saveInstituteSettings(form);
+      await saveInstituteSettings(normalizedForm);
       await logStaffActivity(actor, {
         action: 'settings_updated',
         targetType: 'settings',
         targetId: 'institute',
-        details: `Updated institute and payment account settings (${form.instituteName}).`,
+        details: `Updated institute and payment account settings (${normalizedForm.instituteName}; age eligibility ${minAge}–${maxAge}).`,
       });
-      onSaved(form);
+      onSaved(normalizedForm);
       onToast('Institute and payment account settings saved.');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to save settings.');
@@ -1495,6 +1507,40 @@ export function InstituteSettingsSection({
             onChange={(e) => setForm({ ...form, dueDayOfMonth: Number(e.target.value) })}
             className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
           />
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">
+            Minimum Eligible Age (Years)
+          </label>
+          <input
+            type="number"
+            min={1}
+            max={120}
+            required
+            value={form.minAge ?? DEFAULT_MIN_AGE}
+            onChange={(e) => setForm({ ...form, minAge: Number(e.target.value) })}
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+          <p className="mt-1 text-[11px] text-slate-500">
+            Applied to both Course Admission and Demo Registration forms.
+          </p>
+        </div>
+        <div>
+          <label className="block text-sm font-medium text-[#0B192C] mb-1">
+            Maximum Eligible Age (Years)
+          </label>
+          <input
+            type="number"
+            min={form.minAge ?? DEFAULT_MIN_AGE}
+            max={120}
+            required
+            value={form.maxAge ?? DEFAULT_MAX_AGE}
+            onChange={(e) => setForm({ ...form, maxAge: Number(e.target.value) })}
+            className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+          />
+          <p className="mt-1 text-[11px] text-slate-500">
+            Must be greater than or equal to Minimum Eligible Age.
+          </p>
         </div>
       </div>
 

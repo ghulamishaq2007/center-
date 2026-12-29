@@ -1,18 +1,51 @@
-import { Camera, Check, CheckCircle2, Copy, ExternalLink, Lock, MessageCircle, RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  Calendar,
+  Camera,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  ExternalLink,
+  Info,
+  Loader2,
+  Lock,
+  MessageCircle,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Modal } from './Modal';
 import {
   ADMISSIONS_WHATSAPP_NUMBER,
   buildAdmissionWhatsAppMessage,
   buildAdmissionWhatsAppUrl,
+  loadPublicInfo,
   submitAdmissionApplication,
+  submitFullDemoRegistration,
 } from '../lib/firestoreService';
-import type { Course } from '../lib/types';
-import { cleanCnicDigits, formatCnic, formatFileSize, formatPKR } from '../lib/utils';
-
-const MAX_ADMISSION_PHOTO_BYTES = 5 * 1024 * 1024;
-const ALLOWED_PHOTO_EXTENSIONS = ['jpg', 'jpeg', 'png'];
-const ALLOWED_PHOTO_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
+import {
+  analyzeStudentPhoto,
+  validateStudentPhotoFile,
+  type PhotoVerificationCheckResult,
+} from '../lib/photoVerification';
+import type { Course, DemoClass, RegistrationType } from '../lib/types';
+import {
+  cleanCnicDigits,
+  currentDateKey,
+  formatCnic,
+  formatDemoDate,
+  formatDemoTimeRange,
+  formatFileSize,
+  formatPKR,
+} from '../lib/utils';
+import {
+  DEFAULT_MAX_AGE,
+  DEFAULT_MIN_AGE,
+  getPakistaniPhoneError,
+  normalizeAgeBounds,
+  validateDobAndAge,
+} from '../lib/validation';
 
 const EDUCATION_OPTIONS = [
   'Middle',
@@ -26,39 +59,88 @@ const EDUCATION_OPTIONS = [
 
 interface AdmissionModalProps {
   open: boolean;
-  course: Course | null;
-  allCourses: Course[];
+  course?: Course | null;
+  allCourses?: Course[];
+  demoClass?: DemoClass | null;
+  defaultRegistrationType?: RegistrationType;
   onClose: () => void;
 }
 
-export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionModalProps) {
+export function AdmissionModal({
+  open,
+  course = null,
+  allCourses = [],
+  demoClass = null,
+  defaultRegistrationType = 'course',
+  onClose,
+}: AdmissionModalProps) {
+  const isDemo = Boolean(demoClass) || defaultRegistrationType === 'demo';
+  const registrationType: RegistrationType = isDemo ? 'demo' : 'course';
+
   const [selectedCourseId, setSelectedCourseId] = useState('');
   const [fullName, setFullName] = useState('');
   const [fatherName, setFatherName] = useState('');
   const [cnic, setCnic] = useState('');
+  const [dateOfBirth, setDateOfBirth] = useState('');
   const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [whatsappTouched, setWhatsappTouched] = useState(false);
+  const [emergencyContact, setEmergencyContact] = useState('');
+  const [emergencyTouched, setEmergencyTouched] = useState(false);
   const [education, setEducation] = useState('');
   const [otherEducation, setOtherEducation] = useState('');
   const [address, setAddress] = useState('');
+  const [ageBounds, setAgeBounds] = useState({
+    minAge: DEFAULT_MIN_AGE,
+    maxAge: DEFAULT_MAX_AGE,
+  });
+
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
   const [photoError, setPhotoError] = useState('');
+  const [photoChecking, setPhotoChecking] = useState(false);
+  const [photoCheck, setPhotoCheck] = useState<PhotoVerificationCheckResult | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Synchronous submission lock prevents duplicate Firestore writes on rapid double-clicks
+  const submitLockRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [savedResult, setSavedResult] = useState<{
     id: string;
+    registrationType: RegistrationType;
     message: string;
     whatsappUrl: string;
     courseName: string;
+    demoDate?: string;
+    demoTiming?: string;
   } | null>(null);
 
-  const allowCourseChange = Boolean(course?.allowCourseChange);
-  const openCourses = allCourses.filter((c) => c.status === 'active' && c.admissionsOpen !== false);
+  const allowCourseChange = !isDemo && Boolean(course?.allowCourseChange);
+  const availableCourses = allCourses.filter(
+    (c) => c.status === 'active' && c.admissionsOpen !== false
+  );
   const activeCourse =
     allCourses.find((c) => c.id === selectedCourseId) || course || null;
+  const todayIso = useMemo(() => currentDateKey(), []);
+
+  // Derived read-only age check — cannot be manually edited by the applicant
+  const dobCheck = useMemo(() => {
+    if (!dateOfBirth) {
+      return { age: null as number | null, error: null as string | null };
+    }
+    return validateDobAndAge(dateOfBirth, ageBounds.minAge, ageBounds.maxAge);
+  }, [dateOfBirth, ageBounds.minAge, ageBounds.maxAge]);
+
+  const inlineWhatsappError = useMemo(() => {
+    if (!whatsappTouched && !whatsappNumber) return null;
+    return getPakistaniPhoneError('WhatsApp Number', whatsappNumber, true);
+  }, [whatsappNumber, whatsappTouched]);
+
+  const inlineEmergencyError = useMemo(() => {
+    if (!emergencyTouched && !emergencyContact) return null;
+    return getPakistaniPhoneError('Emergency Contact', emergencyContact, isDemo);
+  }, [emergencyContact, emergencyTouched, isDemo]);
 
   useEffect(() => {
     if (!photoFile) {
@@ -73,67 +155,132 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
   }, [photoFile]);
 
   useEffect(() => {
-    if (open && course) {
-      setSelectedCourseId(course.id);
+    if (open && (course || demoClass)) {
+      let active = true;
+      setSelectedCourseId(course?.id || '');
       setFullName('');
       setFatherName('');
       setCnic('');
+      setDateOfBirth('');
       setWhatsappNumber('');
+      setWhatsappTouched(false);
+      setEmergencyContact('');
+      setEmergencyTouched(false);
       setEducation('');
       setOtherEducation('');
       setAddress('');
       setPhotoFile(null);
       setPhotoError('');
+      setPhotoChecking(false);
+      setPhotoCheck(null);
       if (photoInputRef.current) {
         photoInputRef.current.value = '';
       }
       setError('');
       setCopied(false);
       setSavedResult(null);
+      submitLockRef.current = false;
       setSubmitting(false);
-    }
-  }, [open, course]);
 
-  const handlePhotoChange = (e: ChangeEvent<HTMLInputElement>) => {
+      loadPublicInfo()
+        .then((info) => {
+          if (!active || !info) return;
+          setAgeBounds(normalizeAgeBounds(info.minAge, info.maxAge));
+        })
+        .catch(() => {
+          // Keep default eligibility bounds if publicInfo is unreachable
+        });
+
+      return () => {
+        active = false;
+      };
+    }
+  }, [open, course, demoClass]);
+
+  const handlePhotoChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setPhotoError('');
     setError('');
-    const ext = file.name.toLowerCase().split('.').pop() || '';
-    const typeLower = (file.type || '').toLowerCase();
-    const validType =
-      ALLOWED_PHOTO_EXTENSIONS.includes(ext) &&
-      (!typeLower || ALLOWED_PHOTO_MIME_TYPES.includes(typeLower));
-    if (!validType) {
-      setPhotoError('Only JPG, JPEG, and PNG images are allowed.');
+    setPhotoCheck(null);
+
+    const validationError = validateStudentPhotoFile(file);
+    if (validationError) {
+      setPhotoFile(null);
+      setPhotoError(validationError);
       e.target.value = '';
       return;
     }
-    if (file.size > MAX_ADMISSION_PHOTO_BYTES) {
-      setPhotoError('Image size must be 5 MB or smaller.');
-      e.target.value = '';
-      return;
-    }
+
     setPhotoFile(file);
+    setPhotoChecking(true);
+    try {
+      const check = await analyzeStudentPhoto(file);
+      setPhotoCheck(check);
+      if (!check.passed) {
+        setPhotoError(
+          check.rejectionReason ||
+            'No clear human face was detected. Please upload a clear front-facing student photograph.'
+        );
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Automatic face detection could not complete. Please upload another clear front-facing photograph.';
+      setPhotoCheck({
+        passed: false,
+        status: 'rejected',
+        rejectionReason: message,
+        flags: ['detector_unavailable'],
+        flagCodes: 'detector_unavailable',
+        summary: `Rejected: ${message} Does not confirm identity.`.slice(0, 400),
+        warnings: [message],
+        width: 0,
+        height: 0,
+        blurScore: 0,
+        brightnessScore: 0,
+        faceCount: -1,
+        confidenceScore: 0,
+        faceDetectorAvailable: false,
+      });
+      setPhotoError(message);
+    } finally {
+      setPhotoChecking(false);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setError('');
-
-    if (!activeCourse) {
-      setError('Please select a valid course.');
+    if (submitLockRef.current || submitting) {
       return;
     }
+    setError('');
+    setWhatsappTouched(true);
+    setEmergencyTouched(true);
 
     const cleanName = fullName.trim();
     const cleanFather = fatherName.trim();
     const cnicDigits = cleanCnicDigits(cnic);
     const cleanPhone = whatsappNumber.trim();
-    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    const cleanEmergency = emergencyContact.trim();
+    const cleanDob = dateOfBirth.trim();
     const resolvedEducation =
       education === 'Other' ? otherEducation.trim() : education.trim();
 
+    // 1. Validate required registration fields
+    if (isDemo && !demoClass) {
+      setError('Please select a valid demo class.');
+      return;
+    }
+    if (!isDemo && !activeCourse) {
+      setError('Please select a valid course.');
+      return;
+    }
+    if (!isDemo && activeCourse && activeCourse.admissionsOpen === false) {
+      setError('Admissions for this course are currently closed.');
+      return;
+    }
     if (cleanName.length < 2) {
       setError('Please enter the student full name (at least 2 characters).');
       return;
@@ -146,66 +293,159 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
       setError('Please enter a valid 13-digit CNIC / B-Form number (e.g. 35202-1234567-1).');
       return;
     }
-    if (phoneDigits.length < 10 || phoneDigits.length > 15) {
-      setError('Please enter a valid WhatsApp number (at least 10 digits, e.g. 03001234567).');
+
+    // 2. Validate Pakistani mobile numbers strictly (03XXXXXXXXX, exact 11 digits)
+    const phoneValidationError = getPakistaniPhoneError('WhatsApp Number', cleanPhone, true);
+    if (phoneValidationError) {
+      setError(phoneValidationError);
       return;
     }
+    const emergencyValidationError = getPakistaniPhoneError(
+      'Emergency Contact',
+      cleanEmergency,
+      isDemo
+    );
+    if (emergencyValidationError) {
+      setError(emergencyValidationError);
+      return;
+    }
+
+    // 3. Validate Date of Birth and institute min/max age eligibility
+    const ageValidation = validateDobAndAge(cleanDob, ageBounds.minAge, ageBounds.maxAge);
+    if (ageValidation.error || ageValidation.age === null) {
+      setError(ageValidation.error || 'Please select a valid Date of Birth.');
+      return;
+    }
+
     if (resolvedEducation.length < 2) {
       setError('Please select or enter your education qualification.');
       return;
     }
+
+    // 4. Verify student photograph has passed human face detection
     if (!photoFile) {
-      setPhotoError('Please upload a student picture (JPG, JPEG, or PNG, max 5 MB).');
-      setError('Please upload a student picture before submitting your admission form.');
+      setPhotoError(
+        'Please upload a clear, front-facing student photograph (JPG, JPEG, or PNG, max 5 MB).'
+      );
+      setError('Please upload a student photograph before submitting your form.');
+      return;
+    }
+    if (photoChecking) {
+      setError('Please wait for student photograph verification to complete.');
+      return;
+    }
+    if (!photoCheck || !photoCheck.passed || photoCheck.status === 'rejected') {
+      const reason =
+        photoCheck?.rejectionReason ||
+        'Your photograph did not pass face verification. Please upload a clear front-facing photo showing a human face.';
+      setPhotoError(reason);
+      setError(reason);
       return;
     }
 
+    // 5. Lock submission and save complete record to Firebase Firestore FIRST
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
-      const result = await submitAdmissionApplication({
-        fullName: cleanName,
-        fatherName: cleanFather,
-        cnic: formatCnic(cnicDigits),
-        whatsappNumber: cleanPhone,
-        course: activeCourse,
-        education: resolvedEducation,
-        address: address.trim(),
-        photoFile,
-      });
+      const checkPayload = {
+        passed: photoCheck.passed,
+        status: photoCheck.status,
+        flagCodes: photoCheck.flagCodes,
+        summary: photoCheck.summary,
+      };
 
-      const message = buildAdmissionWhatsAppMessage({
-        fullName: result.application.fullName,
-        fatherName: result.application.fatherName,
-        cnic: result.application.cnic,
-        whatsappNumber: result.application.whatsappNumber,
-        courseName: result.application.courseName,
-        education: result.application.education,
-        address: result.application.address,
-      });
+      if (isDemo && demoClass) {
+        const result = await submitFullDemoRegistration({
+          demoClass,
+          fullName: cleanName,
+          fatherName: cleanFather,
+          cnic: formatCnic(cnicDigits),
+          whatsappNumber: cleanPhone,
+          dateOfBirth: cleanDob,
+          education: resolvedEducation,
+          address: address.trim(),
+          emergencyContact: cleanEmergency,
+          photoFile,
+          photoCheck: checkPayload,
+        });
 
-      const whatsappUrl = buildAdmissionWhatsAppUrl({
-        fullName: result.application.fullName,
-        fatherName: result.application.fatherName,
-        cnic: result.application.cnic,
-        whatsappNumber: result.application.whatsappNumber,
-        courseName: result.application.courseName,
-        education: result.application.education,
-        address: result.application.address,
-      });
+        const formattedDate = formatDemoDate(demoClass.demoDate);
+        const formattedTiming = formatDemoTimeRange(demoClass.startTime, demoClass.endTime);
 
-      setSavedResult({
-        id: result.id,
-        message,
-        whatsappUrl,
-        courseName: result.application.courseName,
-      });
+        const waInput = {
+          registrationType: 'demo' as const,
+          fullName: result.registration.fullName || result.registration.studentName,
+          fatherName: result.registration.fatherName || cleanFather,
+          cnic: result.registration.cnic || formatCnic(cnicDigits),
+          dateOfBirth: result.registration.dateOfBirth || cleanDob,
+          age: result.registration.age ?? ageValidation.age,
+          whatsappNumber: result.registration.whatsappNumber,
+          courseName: result.registration.courseName,
+          demoDate: formattedDate,
+          demoTiming: formattedTiming,
+          education: result.registration.education || resolvedEducation,
+          address: result.registration.address,
+          emergencyContact: result.registration.emergencyContact || cleanEmergency,
+        };
+
+        // 6. ONLY after confirmed Firebase save, transition to confirmation + WhatsApp handoff
+        setSavedResult({
+          id: result.id,
+          registrationType: 'demo',
+          message: buildAdmissionWhatsAppMessage(waInput),
+          whatsappUrl: buildAdmissionWhatsAppUrl(waInput),
+          courseName: result.registration.courseName,
+          demoDate: formattedDate,
+          demoTiming: formattedTiming,
+        });
+      } else if (activeCourse) {
+        const result = await submitAdmissionApplication({
+          registrationType: 'course',
+          fullName: cleanName,
+          fatherName: cleanFather,
+          cnic: formatCnic(cnicDigits),
+          whatsappNumber: cleanPhone,
+          dateOfBirth: cleanDob,
+          course: activeCourse,
+          education: resolvedEducation,
+          address: address.trim(),
+          emergencyContact: cleanEmergency,
+          photoFile,
+          photoCheck: checkPayload,
+        });
+
+        const waInput = {
+          registrationType: 'course' as const,
+          fullName: result.application.fullName,
+          fatherName: result.application.fatherName,
+          cnic: result.application.cnic,
+          dateOfBirth: result.application.dateOfBirth || cleanDob,
+          age: result.application.age ?? ageValidation.age,
+          whatsappNumber: result.application.whatsappNumber,
+          courseName: result.application.courseName,
+          education: result.application.education,
+          address: result.application.address,
+          emergencyContact: result.application.emergencyContact,
+        };
+
+        // 6. ONLY after confirmed Firebase save, transition to confirmation + WhatsApp handoff
+        setSavedResult({
+          id: result.id,
+          registrationType: 'course',
+          message: buildAdmissionWhatsAppMessage(waInput),
+          whatsappUrl: buildAdmissionWhatsAppUrl(waInput),
+          courseName: result.application.courseName,
+        });
+      }
     } catch (err) {
+      // Firebase save failed — DO NOT open WhatsApp or show success confirmation
       setError(
         err instanceof Error
-          ? err.message
-          : 'Could not save your admission request. Please try again.'
+          ? `${err.message} (Your registration was NOT saved and WhatsApp was not opened.)`
+          : 'Could not save your registration to the database. Please try again. (WhatsApp was not opened.)'
       );
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -221,18 +461,33 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
     }
   };
 
+  const subtitle = savedResult
+    ? savedResult.registrationType === 'demo'
+      ? `Demo Class: ${savedResult.courseName}`
+      : `Course: ${savedResult.courseName}`
+    : isDemo && demoClass
+    ? `${demoClass.courseName} · Free Demo Class (No Fee)`
+    : activeCourse
+    ? `${activeCourse.code} · ${activeCourse.duration} · ${formatPKR(activeCourse.defaultFee)}/mo`
+    : undefined;
+
+  const isSubmitBlocked =
+    submitting || photoChecking || !photoFile || !photoCheck?.passed;
+
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={savedResult ? 'Application Saved — Send on WhatsApp' : 'Course Admission Form'}
-      subtitle={
+      title={
         savedResult
-          ? `Course: ${savedResult.courseName}`
-          : activeCourse
-          ? `${activeCourse.code} · ${activeCourse.duration} · ${formatPKR(activeCourse.defaultFee)}/mo`
-          : undefined
+          ? savedResult.registrationType === 'demo'
+            ? 'Demo Registration Saved — Send on WhatsApp'
+            : 'Application Saved — Send on WhatsApp'
+          : isDemo
+          ? 'Free Demo Class Registration Form'
+          : 'Course Admission Form'
       }
+      subtitle={subtitle}
       size="lg"
     >
       {savedResult ? (
@@ -241,11 +496,29 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
             <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
             <div className="text-sm text-emerald-900">
               <p className="font-semibold">
-                Your admission record has been saved in our system.
+                {savedResult.registrationType === 'demo'
+                  ? 'Your free demo class registration has been saved.'
+                  : 'Your admission record has been saved in our system.'}
               </p>
+              {savedResult.registrationType === 'demo' &&
+                (savedResult.demoDate || savedResult.demoTiming) && (
+                  <p className="mt-1 text-xs font-medium text-emerald-800">
+                    {savedResult.demoDate}
+                    {savedResult.demoDate && savedResult.demoTiming ? ' · ' : ''}
+                    {savedResult.demoTiming}
+                  </p>
+                )}
               <p className="mt-1 text-emerald-800">
-                Your message has <strong>not</strong> been sent automatically on WhatsApp. Click the button below to open WhatsApp with your details pre-filled, then press <strong>Send</strong> inside WhatsApp to notify our admissions desk ({ADMISSIONS_WHATSAPP_NUMBER}).
+                Your record is confirmed in Firebase. Now click the button below to open WhatsApp
+                with your complete details pre-filled, then press <strong>Send</strong> inside
+                WhatsApp to notify our team ({ADMISSIONS_WHATSAPP_NUMBER}).
               </p>
+              {savedResult.registrationType === 'demo' && (
+                <p className="mt-1.5 text-xs text-emerald-800">
+                  Note: Demo registration is 100% free and does not enroll you as a paid course
+                  student. Your uploaded photograph will be manually reviewed by an administrator.
+                </p>
+              )}
             </div>
           </div>
 
@@ -289,10 +562,36 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
           </div>
         </div>
       ) : (
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <p className="text-xs text-slate-600 bg-blue-50 border border-blue-100 rounded-lg p-3">
-            Complete the form below to register your admission request. Your application will be saved first, then you will open WhatsApp ({ADMISSIONS_WHATSAPP_NUMBER}) to press Send and confirm with our admissions team.
-          </p>
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
+          {isDemo && demoClass ? (
+            <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 text-xs text-emerald-900">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
+                  Selected Demo Class
+                </p>
+                <p className="text-sm font-bold text-[#0B192C]">{demoClass.courseName}</p>
+                <div className="flex flex-wrap items-center gap-3 text-slate-700 pt-0.5">
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    <Calendar className="w-3.5 h-3.5 text-emerald-700" />
+                    {formatDemoDate(demoClass.demoDate)}
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    <Clock className="w-3.5 h-3.5 text-emerald-700" />
+                    {formatDemoTimeRange(demoClass.startTime, demoClass.endTime)}
+                  </span>
+                </div>
+              </div>
+              <span className="self-start sm:self-center text-xs font-semibold px-2.5 py-1 rounded border bg-white text-emerald-800 border-emerald-300 shrink-0">
+                Free Demo Class
+              </span>
+            </div>
+          ) : (
+            <p className="text-xs rounded-lg p-3 border text-slate-600 bg-blue-50 border-blue-100">
+              Complete the form below to register your admission request. Your application will be
+              saved first, then you will open WhatsApp ({ADMISSIONS_WHATSAPP_NUMBER}) to press Send
+              and confirm with our admissions team.
+            </p>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -340,45 +639,97 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
 
             <div>
               <label className="block text-sm font-medium text-[#0B192C] mb-1">
+                Date of Birth <span className="text-red-600">*</span>
+              </label>
+              <input
+                type="date"
+                required
+                max={todayIso}
+                value={dateOfBirth}
+                onChange={(e) => setDateOfBirth(e.target.value)}
+                className={`w-full px-3.5 py-2 font-mono text-sm border rounded-lg focus:outline-none focus:ring-2 ${
+                  dobCheck.error
+                    ? 'border-red-400 focus:ring-red-200 focus:border-red-500'
+                    : 'border-slate-300 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]'
+                }`}
+              />
+              {dateOfBirth ? (
+                dobCheck.error ? (
+                  <p className="mt-1 text-xs font-medium text-red-700">{dobCheck.error}</p>
+                ) : dobCheck.age !== null ? (
+                  <p className="mt-1 text-xs font-medium text-emerald-700">
+                    Calculated Age: <span className="font-mono font-bold">{dobCheck.age}</span> years (Eligible: {ageBounds.minAge}–{ageBounds.maxAge} yrs)
+                  </p>
+                ) : null
+              ) : (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Eligible age: {ageBounds.minAge}–{ageBounds.maxAge} years (age calculated automatically).
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">
                 WhatsApp Number <span className="text-red-600">*</span>
               </label>
               <input
                 type="tel"
+                inputMode="numeric"
                 required
                 value={whatsappNumber}
-                onChange={(e) => setWhatsappNumber(e.target.value)}
+                onChange={(e) => {
+                  setWhatsappNumber(e.target.value);
+                  if (!whatsappTouched) setWhatsappTouched(true);
+                }}
+                onBlur={() => setWhatsappTouched(true)}
                 placeholder="03001234567"
-                className="w-full px-3.5 py-2 font-mono text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                className={`w-full px-3.5 py-2 font-mono text-sm border rounded-lg focus:outline-none focus:ring-2 ${
+                  inlineWhatsappError
+                    ? 'border-red-400 focus:ring-red-200 focus:border-red-500'
+                    : 'border-slate-300 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]'
+                }`}
               />
+              {inlineWhatsappError ? (
+                <p className="mt-1 text-xs font-medium text-red-700">{inlineWhatsappError}</p>
+              ) : (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Format: <span className="font-mono">03XXXXXXXXX</span> (exact 11 digits, no spaces or dashes).
+                </p>
+              )}
             </div>
 
-            <div className="sm:col-span-2">
+            <div>
               <label className="block text-sm font-medium text-[#0B192C] mb-1">
-                Selected Course <span className="text-red-600">*</span>
+                Emergency Contact{' '}
+                {isDemo ? (
+                  <span className="text-red-600">*</span>
+                ) : (
+                  <span className="text-slate-400 font-normal">(optional)</span>
+                )}
               </label>
-              {allowCourseChange && openCourses.length > 1 ? (
-                <select
-                  required
-                  value={selectedCourseId}
-                  onChange={(e) => setSelectedCourseId(e.target.value)}
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-                >
-                  {openCourses.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.title} ({c.duration} · {formatPKR(c.defaultFee)}/mo)
-                    </option>
-                  ))}
-                </select>
+              <input
+                type="tel"
+                inputMode="numeric"
+                required={isDemo}
+                value={emergencyContact}
+                onChange={(e) => {
+                  setEmergencyContact(e.target.value);
+                  if (!emergencyTouched) setEmergencyTouched(true);
+                }}
+                onBlur={() => setEmergencyTouched(true)}
+                placeholder="03001234567"
+                className={`w-full px-3.5 py-2 font-mono text-sm border rounded-lg focus:outline-none focus:ring-2 ${
+                  inlineEmergencyError
+                    ? 'border-red-400 focus:ring-red-200 focus:border-red-500'
+                    : 'border-slate-300 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]'
+                }`}
+              />
+              {inlineEmergencyError ? (
+                <p className="mt-1 text-xs font-medium text-red-700">{inlineEmergencyError}</p>
               ) : (
-                <div className="relative">
-                  <input
-                    type="text"
-                    readOnly
-                    value={activeCourse ? `${activeCourse.title} (${activeCourse.duration} · ${formatPKR(activeCourse.defaultFee)}/mo)` : ''}
-                    className="w-full pl-3.5 pr-9 py-2 text-sm font-medium text-[#0B192C] bg-slate-100 border border-slate-300 rounded-lg cursor-not-allowed"
-                  />
-                  <Lock className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-                </div>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Parent / guardian mobile: <span className="font-mono">03XXXXXXXXX</span> (11 digits).
+                </p>
               )}
             </div>
 
@@ -401,8 +752,29 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
               </select>
             </div>
 
-            {education === 'Other' ? (
-              <div>
+            <div>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">
+                Calculated Age
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  readOnly
+                  tabIndex={-1}
+                  value={
+                    dobCheck.age !== null ? `${dobCheck.age} years` : 'Select Date of Birth'
+                  }
+                  className="w-full pl-3.5 pr-9 py-2 text-sm font-mono font-semibold text-[#0B192C] bg-slate-100 border border-slate-300 rounded-lg cursor-not-allowed"
+                />
+                <Lock
+                  className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2"
+                  aria-hidden="true"
+                />
+              </div>
+            </div>
+
+            {education === 'Other' && (
+              <div className="sm:col-span-2">
                 <label className="block text-sm font-medium text-[#0B192C] mb-1">
                   Specify Education <span className="text-red-600">*</span>
                 </label>
@@ -415,73 +787,189 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
                   className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
                 />
               </div>
-            ) : (
-              <div>
-                <label className="block text-sm font-medium text-[#0B192C] mb-1">
-                  Address <span className="text-slate-400 font-normal">(optional)</span>
-                </label>
-                <input
-                  type="text"
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
-                  placeholder="City / area"
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-                />
-              </div>
-            )}
-
-            {education === 'Other' && (
-              <div className="sm:col-span-2">
-                <label className="block text-sm font-medium text-[#0B192C] mb-1">
-                  Address <span className="text-slate-400 font-normal">(optional)</span>
-                </label>
-                <input
-                  type="text"
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
-                  placeholder="City / area"
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-                />
-              </div>
             )}
 
             <div className="sm:col-span-2">
-              <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
-                Student Picture <span className="text-red-600">*</span>
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">
+                Address <span className="text-slate-400 font-normal">(optional)</span>
               </label>
+              <input
+                type="text"
+                maxLength={300}
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="City / area"
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+              />
+            </div>
+
+            {/* Locked Selected Demo Class or Course field */}
+            <div className="sm:col-span-2">
+              <label className="block text-sm font-medium text-[#0B192C] mb-1">
+                {isDemo ? 'Selected Demo Class' : 'Selected Course'}{' '}
+                <span className="text-red-600">*</span>
+              </label>
+              {isDemo && demoClass ? (
+                <div className="relative">
+                  <input
+                    type="text"
+                    readOnly
+                    value={`${demoClass.courseName} — ${formatDemoDate(demoClass.demoDate)} · ${formatDemoTimeRange(demoClass.startTime, demoClass.endTime)} (Free Demo)`}
+                    className="w-full pl-3.5 pr-9 py-2 text-sm font-medium text-[#0B192C] bg-slate-100 border border-slate-300 rounded-lg cursor-not-allowed"
+                  />
+                  <Lock
+                    className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2"
+                    aria-hidden="true"
+                  />
+                </div>
+              ) : allowCourseChange && availableCourses.length > 1 ? (
+                <select
+                  required
+                  value={selectedCourseId}
+                  onChange={(e) => setSelectedCourseId(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                >
+                  {availableCourses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {`${c.title} (${c.duration} · ${formatPKR(c.defaultFee)}/mo)`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="relative">
+                  <input
+                    type="text"
+                    readOnly
+                    value={
+                      activeCourse
+                        ? `${activeCourse.title} (${activeCourse.duration} · ${formatPKR(activeCourse.defaultFee)}/mo)`
+                        : ''
+                    }
+                    className="w-full pl-3.5 pr-9 py-2 text-sm font-medium text-[#0B192C] bg-slate-100 border border-slate-300 rounded-lg cursor-not-allowed"
+                  />
+                  <Lock
+                    className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2"
+                    aria-hidden="true"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Student Picture Upload with Strict Human Face Detection */}
+            <div className="sm:col-span-2 space-y-2">
+              <label className="block text-sm font-medium text-[#0B192C]">
+                Student Photograph <span className="text-red-600">*</span>
+              </label>
+              <p className="text-[11px] text-slate-600">
+                Upload a <strong>clear, recent, front-facing human photograph</strong> with good
+                lighting. Product photos, wallpapers, landscapes, animals, blurry images, masks, and
+                sunglasses are not accepted.
+              </p>
               <input
                 ref={photoInputRef}
                 type="file"
                 accept=".jpg,.jpeg,.png,image/jpeg,image/png"
-                onChange={handlePhotoChange}
+                onChange={(e) => void handlePhotoChange(e)}
                 className="sr-only"
-                id="admission-student-photo-input"
+                id={isDemo ? 'demo-student-photo-input' : 'admission-student-photo-input'}
               />
               {photoPreviewUrl && photoFile ? (
-                <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                  <img
-                    src={photoPreviewUrl}
-                    alt="Selected student picture preview"
-                    className="w-24 h-24 rounded-lg object-cover border border-slate-300 bg-white shrink-0"
-                  />
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <p className="text-sm font-semibold text-[#0B192C] truncate">{photoFile.name}</p>
-                    <p className="text-xs text-slate-500">
-                      {formatFileSize(photoFile.size)} · Ready to upload with your admission
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => photoInputRef.current?.click()}
-                      className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded-lg transition-colors"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      Change Picture
-                    </button>
+                <div
+                  className={`space-y-2.5 p-3.5 border rounded-xl ${
+                    photoCheck && !photoCheck.passed
+                      ? 'bg-red-50/40 border-red-300'
+                      : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+                    <img
+                      src={photoPreviewUrl}
+                      alt="Selected student photograph preview"
+                      className={`w-24 h-24 rounded-lg object-cover border bg-white shrink-0 ${
+                        photoCheck && !photoCheck.passed ? 'border-red-300' : 'border-slate-300'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="text-sm font-semibold text-[#0B192C] truncate">
+                        {photoFile.name}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {formatFileSize(photoFile.size)}
+                        {photoCheck && photoCheck.width > 0
+                          ? ` · ${photoCheck.width}×${photoCheck.height}px`
+                          : ''}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => photoInputRef.current?.click()}
+                        className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded-lg transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        {photoCheck && !photoCheck.passed
+                          ? 'Upload Another Photograph'
+                          : 'Change Photograph'}
+                      </button>
+                    </div>
                   </div>
+
+                  {photoChecking ? (
+                    <div className="flex items-center gap-2 p-2.5 text-xs text-slate-700 bg-white border border-slate-200 rounded-lg">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
+                      Verifying human face visibility and image clarity...
+                    </div>
+                  ) : photoCheck ? (
+                    !photoCheck.passed ? (
+                      <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-red-900 text-xs space-y-1.5">
+                        <div className="flex items-start gap-2 font-semibold">
+                          <ShieldAlert className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                          <span>Photograph Rejected — Submission Blocked</span>
+                        </div>
+                        <p>{photoCheck.rejectionReason}</p>
+                        <p className="text-[11px] opacity-85 pt-0.5">
+                          Please upload a clear, well-lit, solo front-facing photograph of the
+                          student to continue.
+                        </p>
+                      </div>
+                    ) : (
+                      <div
+                        className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+                          photoCheck.status === 'flagged'
+                            ? 'bg-amber-50 border-amber-200 text-amber-900'
+                            : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2 font-semibold">
+                          {photoCheck.status === 'flagged' ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                          ) : (
+                            <Info className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                          )}
+                          <span>
+                            {photoCheck.status === 'flagged'
+                              ? 'Human Face Detected — Flagged for Manual Admin Review'
+                              : 'Human Face Detected — Pending Manual Admin Approval'}
+                          </span>
+                        </div>
+                        {photoCheck.warnings.length > 0 && (
+                          <ul className="list-disc pl-5 space-y-0.5">
+                            {photoCheck.warnings.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
+                        <p className="text-[11px] opacity-85 pt-0.5">
+                          Note: Face detection checks only whether a clear human face is visible in
+                          the photo — it does not confirm a person&apos;s real identity. An
+                          authorized administrator will manually review and approve or reject every
+                          photograph.
+                        </p>
+                      </div>
+                    )
+                  ) : null}
                 </div>
               ) : (
                 <label
-                  htmlFor="admission-student-photo-input"
+                  htmlFor={isDemo ? 'demo-student-photo-input' : 'admission-student-photo-input'}
                   className="flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-3 p-4 border-2 border-dashed border-slate-300 hover:border-[#1D4ED8] bg-slate-50/70 hover:bg-blue-50/40 rounded-xl cursor-pointer transition-colors"
                 >
                   <div className="w-11 h-11 rounded-full bg-blue-100 text-[#1D4ED8] flex items-center justify-center shrink-0">
@@ -489,16 +977,17 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
                   </div>
                   <div className="text-center sm:text-left">
                     <p className="text-sm font-semibold text-[#0B192C]">
-                      Upload Student Picture
+                      Upload Student Photograph
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      JPG, JPEG, or PNG · Maximum size 5 MB
+                      Clear front-facing human photo (JPG, JPEG, PNG · Max 5 MB) · No mask or
+                      sunglasses
                     </p>
                   </div>
                 </label>
               )}
-              {photoError && (
-                <p className="mt-1.5 text-xs font-medium text-red-700">{photoError}</p>
+              {photoError && (!photoCheck || photoCheck.passed) && (
+                <p className="text-xs font-medium text-red-700">{photoError}</p>
               )}
             </div>
           </div>
@@ -519,11 +1008,17 @@ export function AdmissionModal({ open, course, allCourses, onClose }: AdmissionM
             </button>
             <button
               type="submit"
-              disabled={submitting}
-              className="inline-flex items-center justify-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors"
+              disabled={isSubmitBlocked}
+              className="inline-flex items-center justify-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 disabled:cursor-not-allowed rounded-lg transition-colors"
             >
               <MessageCircle className="w-4 h-4" />
-              {submitting ? 'Saving Application...' : 'Send Now on WhatsApp'}
+              {submitting
+                ? 'Saving to Database...'
+                : photoChecking
+                ? 'Verifying Photo...'
+                : isDemo
+                ? 'Register for Free Demo Class'
+                : 'Submit & Open WhatsApp'}
             </button>
           </div>
         </form>

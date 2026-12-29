@@ -25,12 +25,15 @@ import type {
   InstituteSettings,
   Payment,
   PaymentMethod,
+  PhotoVerificationStatus,
   PublicInfo,
+  RegistrationType,
   Student,
 } from './types';
 import {
   cacheAdmissionPhotoBlobUrl,
   cacheDemoImageBlobUrl,
+  cacheDemoRegPhotoBlobUrl,
   prepareAdmissionPhotoPayload,
   prepareDemoImagePayload,
 } from './submissionFiles';
@@ -39,6 +42,7 @@ import {
   CAMPUS_IMAGE,
   COURSE_IMAGES,
   DEMO_IMAGE_SCHEME,
+  DEMO_REG_PHOTO_SCHEME,
   INSTITUTE_MOTTO,
   INSTITUTE_NAME,
   buildDueDate,
@@ -49,6 +53,14 @@ import {
   isValidHttpOrUploadUrl,
   normalizeTxKey,
 } from './utils';
+import {
+  DEFAULT_MAX_AGE,
+  DEFAULT_MIN_AGE,
+  formatDobDisplay,
+  getPakistaniPhoneError,
+  normalizeAgeBounds,
+  validateDobAndAge,
+} from './validation';
 
 export const ADMISSIONS_WHATSAPP_NUMBER = '03702389854';
 export const ADMISSIONS_WHATSAPP_BASE_URL = 'https://wa.me/923702389854';
@@ -68,6 +80,8 @@ export const DEFAULT_SETTINGS: InstituteSettings = {
   contactEmail: 'admissions@learnandearnhub.pk',
   address: 'Online Campus — Nationwide, Pakistan',
   studentIdPrefix: 'LEH',
+  minAge: DEFAULT_MIN_AGE,
+  maxAge: DEFAULT_MAX_AGE,
 };
 
 export async function loadPublicInfo(): Promise<PublicInfo | null> {
@@ -119,22 +133,39 @@ export async function deleteCourseDoc(courseId: string): Promise<void> {
 }
 
 export function buildAdmissionWhatsAppMessage(app: {
+  registrationType?: RegistrationType;
   fullName: string;
   fatherName: string;
   cnic: string;
   whatsappNumber: string;
+  dateOfBirth?: string;
+  age?: number;
   courseName: string;
+  demoDate?: string;
+  demoTiming?: string;
   education: string;
   address?: string;
+  emergencyContact?: string;
 }): string {
+  const isDemo = app.registrationType === 'demo';
   const lines = [
-    'NEW ADMISSION REQUEST - LEARN & EARN HUB',
+    isDemo
+      ? 'NEW DEMO CLASS REGISTRATION - LEARN & EARN HUB'
+      : 'NEW ADMISSION REQUEST - LEARN & EARN HUB',
     '',
+    ...(isDemo ? ['Registration Type: Free Demo Class'] : []),
     `Student Name: ${app.fullName.trim()}`,
     `Father Name: ${app.fatherName.trim()}`,
     `CNIC: ${app.cnic.trim()}`,
+    ...(app.dateOfBirth ? [`Date of Birth: ${formatDobDisplay(app.dateOfBirth)} (${app.dateOfBirth})`] : []),
+    ...(typeof app.age === 'number' && Number.isFinite(app.age) ? [`Age: ${app.age} years`] : []),
     `WhatsApp Number: ${app.whatsappNumber.trim()}`,
-    `Selected Course: ${app.courseName.trim()}`,
+    ...(app.emergencyContact?.trim() ? [`Emergency Contact: ${app.emergencyContact.trim()}`] : []),
+    isDemo
+      ? `Selected Demo Class: ${app.courseName.trim()}`
+      : `Selected Course: ${app.courseName.trim()}`,
+    ...(isDemo && app.demoDate ? [`Demo Date: ${app.demoDate}`] : []),
+    ...(isDemo && app.demoTiming ? [`Demo Time: ${app.demoTiming}`] : []),
     `Education: ${app.education.trim()}`,
     `Address: ${(app.address || '').trim() || 'Not Provided'}`,
   ];
@@ -142,32 +173,51 @@ export function buildAdmissionWhatsAppMessage(app: {
 }
 
 export function buildAdmissionWhatsAppUrl(app: {
+  registrationType?: RegistrationType;
   fullName: string;
   fatherName: string;
   cnic: string;
   whatsappNumber: string;
+  dateOfBirth?: string;
+  age?: number;
   courseName: string;
+  demoDate?: string;
+  demoTiming?: string;
   education: string;
   address?: string;
+  emergencyContact?: string;
 }): string {
   const message = buildAdmissionWhatsAppMessage(app);
   return `${ADMISSIONS_WHATSAPP_BASE_URL}?text=${encodeURIComponent(message)}`;
 }
 
 export async function submitAdmissionApplication(input: {
+  registrationType?: RegistrationType;
   fullName: string;
   fatherName: string;
   cnic: string;
   whatsappNumber: string;
+  dateOfBirth: string;
   course: Course;
   education: string;
   address?: string;
+  emergencyContact?: string;
   photoFile: File;
+  photoCheck?: {
+    passed: boolean;
+    status: 'pending_review' | 'flagged' | 'rejected';
+    flagCodes: string;
+    summary: string;
+  };
 }): Promise<{ id: string; application: Omit<AdmissionApplication, 'createdAt' | 'updatedAt'> }> {
+  const registrationType: RegistrationType = input.registrationType === 'demo' ? 'demo' : 'course';
+  const isDemo = registrationType === 'demo';
   const fullName = input.fullName.trim();
   const fatherName = input.fatherName.trim();
   const cnicDigits = cleanCnicDigits(input.cnic);
   const whatsappNumber = input.whatsappNumber.trim();
+  const emergencyContact = (input.emergencyContact || '').trim();
+  const dateOfBirth = (input.dateOfBirth || '').trim();
   const education = input.education.trim();
   const address = (input.address || '').trim();
 
@@ -180,15 +230,30 @@ export async function submitAdmissionApplication(input: {
   if (cnicDigits.length !== 13) {
     throw new Error('Please enter a valid 13-digit CNIC / B-Form number (e.g. 35202-1234567-1).');
   }
-  const phoneDigits = whatsappNumber.replace(/\D/g, '');
-  if (phoneDigits.length < 10 || phoneDigits.length > 15) {
-    throw new Error('Please enter a valid WhatsApp number (e.g. 03001234567).');
+  const phoneErr = getPakistaniPhoneError('WhatsApp Number', whatsappNumber, true);
+  if (phoneErr) {
+    throw new Error(phoneErr);
+  }
+  const emergencyErr = getPakistaniPhoneError('Emergency Contact', emergencyContact, isDemo);
+  if (emergencyErr) {
+    throw new Error(emergencyErr);
+  }
+  const publicInfo = await loadPublicInfo();
+  const ageBounds = normalizeAgeBounds(publicInfo?.minAge, publicInfo?.maxAge);
+  const dobCheck = validateDobAndAge(dateOfBirth, ageBounds.minAge, ageBounds.maxAge);
+  if (dobCheck.error || dobCheck.age === null) {
+    throw new Error(dobCheck.error || 'Please enter a valid Date of Birth.');
   }
   if (education.length < 2) {
     throw new Error('Please select or enter your education level.');
   }
   if (!input.photoFile) {
     throw new Error('Please upload a student picture (JPG, JPEG, or PNG, max 5 MB).');
+  }
+  if (!input.photoCheck || !input.photoCheck.passed || input.photoCheck.status === 'rejected') {
+    throw new Error(
+      'Student photograph verification failed. Please upload a clear front-facing photograph containing a visible human face.'
+    );
   }
 
   // Validate and prepare student picture before writing to Firestore
@@ -201,25 +266,41 @@ export async function submitAdmissionApplication(input: {
     throw new Error('This course is no longer available. Please refresh the page.');
   }
   const liveCourse = courseSnap.data() as Omit<Course, 'id'>;
-  if (liveCourse.status !== 'active' || liveCourse.admissionsOpen === false) {
+  if (liveCourse.status !== 'active') {
+    throw new Error('This course is no longer active.');
+  }
+  if (!isDemo && liveCourse.admissionsOpen === false) {
     throw new Error('Admissions for this course are currently closed.');
   }
 
   const cnicFormatted = formatCnic(cnicDigits);
-  const admissionId = `${cnicDigits}_${input.course.id}`;
+  const admissionId = isDemo
+    ? `${cnicDigits}_${input.course.id}_demo`
+    : `${cnicDigits}_${input.course.id}`;
   const photoUrl = `${ADMISSION_PHOTO_SCHEME}${admissionId}`;
+  const photoStatus: PhotoVerificationStatus =
+    input.photoCheck.status === 'flagged' ? 'flagged' : 'pending_review';
   const payload = {
+    registrationType,
     fullName: fullName.slice(0, 120),
     fatherName: fatherName.slice(0, 120),
     cnic: cnicFormatted,
     cnicDigits,
     whatsappNumber: whatsappNumber.slice(0, 24),
+    dateOfBirth,
+    age: dobCheck.age,
     courseId: input.course.id,
     courseName: liveCourse.title.slice(0, 120),
-    courseFee: Math.max(0, Math.round(Number(liveCourse.defaultFee) || 0)),
+    courseFee: isDemo ? 0 : Math.max(0, Math.round(Number(liveCourse.defaultFee) || 0)),
     education: education.slice(0, 120),
     address: address.slice(0, 300),
+    emergencyContact: emergencyContact.slice(0, 24),
     photoUrl,
+    photoStatus,
+    photoFlags: (input.photoCheck?.flagCodes || '').slice(0, 240),
+    photoQualitySummary: (input.photoCheck?.summary || 'Pending manual admin photo review. Does not confirm identity.').slice(0, 400),
+    photoVerificationNote: '',
+    photoReuploadRequested: false,
     status: 'pending' as const,
     adminNote: '',
     convertedStudentId: '',
@@ -253,7 +334,9 @@ export async function submitAdmissionApplication(input: {
       msg.includes('already-exists')
     ) {
       throw new Error(
-        `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
+        isDemo
+          ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
+          : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
       );
     }
     handleFirestoreError(err, OperationType.CREATE, `admissions/${admissionId}`);
@@ -263,6 +346,26 @@ export async function submitAdmissionApplication(input: {
     id: admissionId,
     application: { id: admissionId, ...payload },
   };
+}
+
+export async function reviewAdmissionPhoto(params: {
+  admissionId: string;
+  photoStatus: Extract<PhotoVerificationStatus, 'approved' | 'rejected' | 'reupload_requested'>;
+  note?: string;
+  reviewedBy: string;
+}): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'admissions', params.admissionId), {
+      photoStatus: params.photoStatus,
+      photoVerificationNote: (params.note || '').trim().slice(0, 400),
+      photoReuploadRequested: params.photoStatus === 'reupload_requested',
+      photoReviewedBy: params.reviewedBy.trim().slice(0, 128),
+      photoReviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `admissions/${params.admissionId}`);
+  }
 }
 
 export async function updateAdmissionStatus(params: {
@@ -368,10 +471,13 @@ export async function loadInstituteSettings(): Promise<InstituteSettings> {
         const clean = (val || '').trim();
         return !clean || clean.toLowerCase() === 'configure in settings' ? '03702389854' : clean;
       };
+      const bounds = normalizeAgeBounds(loaded.minAge, loaded.maxAge);
       return {
         ...loaded,
         jazzCashNumber: normalizeAccountNumber(loaded.jazzCashNumber),
         easyPaisaNumber: normalizeAccountNumber(loaded.easyPaisaNumber),
+        minAge: bounds.minAge,
+        maxAge: bounds.maxAge,
       };
     }
     return DEFAULT_SETTINGS;
@@ -381,6 +487,7 @@ export async function loadInstituteSettings(): Promise<InstituteSettings> {
 }
 
 export async function saveInstituteSettings(settings: InstituteSettings): Promise<void> {
+  const ageBounds = normalizeAgeBounds(settings.minAge, settings.maxAge);
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'settings', 'institute'), {
@@ -397,6 +504,8 @@ export async function saveInstituteSettings(settings: InstituteSettings): Promis
       contactEmail: settings.contactEmail.trim().slice(0, 160),
       address: (settings.address || '').trim().slice(0, 240),
       studentIdPrefix: (settings.studentIdPrefix || 'LEH').trim().toUpperCase().slice(0, 16),
+      minAge: ageBounds.minAge,
+      maxAge: ageBounds.maxAge,
       updatedAt: serverTimestamp(),
     });
     batch.set(doc(db, 'publicInfo', 'institute'), {
@@ -406,6 +515,8 @@ export async function saveInstituteSettings(settings: InstituteSettings): Promis
       contactEmail: settings.contactEmail.trim().slice(0, 160),
       address: (settings.address || '').trim().slice(0, 240),
       supportHours: 'Mon – Sat, 9:00 AM – 8:00 PM PKT',
+      minAge: ageBounds.minAge,
+      maxAge: ageBounds.maxAge,
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
@@ -1047,9 +1158,243 @@ export async function deleteDemoClassDoc(demoClassId: string, registrationIds: s
       } catch {
         // Best-effort cleanup of linked registrations
       }
+      try {
+        await deleteDoc(doc(db, 'demoRegistrationPhotos', regId));
+      } catch {
+        // Ignore if no uploaded registration photo existed
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `demoClasses/${demoClassId}`);
+  }
+}
+
+export async function submitFullDemoRegistration(input: {
+  demoClass: DemoClass;
+  fullName: string;
+  fatherName: string;
+  cnic: string;
+  whatsappNumber: string;
+  dateOfBirth: string;
+  education: string;
+  address?: string;
+  emergencyContact: string;
+  photoFile: File;
+  photoCheck?: {
+    passed: boolean;
+    status: 'pending_review' | 'flagged' | 'rejected';
+    flagCodes: string;
+    summary: string;
+  };
+}): Promise<{ id: string; registration: Omit<DemoRegistration, 'createdAt' | 'updatedAt'> }> {
+  const fullName = input.fullName.trim();
+  const fatherName = input.fatherName.trim();
+  const cnicDigits = cleanCnicDigits(input.cnic);
+  const whatsappNumber = input.whatsappNumber.trim();
+  const dateOfBirth = (input.dateOfBirth || '').trim();
+  const education = input.education.trim();
+  const address = (input.address || '').trim();
+  const emergencyContact = input.emergencyContact.trim();
+
+  if (fullName.length < 2) {
+    throw new Error('Please enter the student full name.');
+  }
+  if (fatherName.length < 2) {
+    throw new Error('Please enter the father name.');
+  }
+  if (cnicDigits.length !== 13) {
+    throw new Error('Please enter a valid 13-digit CNIC / B-Form number (e.g. 35202-1234567-1).');
+  }
+  const phoneErr = getPakistaniPhoneError('WhatsApp Number', whatsappNumber, true);
+  if (phoneErr) {
+    throw new Error(phoneErr);
+  }
+  const emergencyErr = getPakistaniPhoneError('Emergency Contact', emergencyContact, true);
+  if (emergencyErr) {
+    throw new Error(emergencyErr);
+  }
+  const publicInfo = await loadPublicInfo();
+  const ageBounds = normalizeAgeBounds(publicInfo?.minAge, publicInfo?.maxAge);
+  const dobCheck = validateDobAndAge(dateOfBirth, ageBounds.minAge, ageBounds.maxAge);
+  if (dobCheck.error || dobCheck.age === null) {
+    throw new Error(dobCheck.error || 'Please enter a valid Date of Birth.');
+  }
+  if (education.length < 2) {
+    throw new Error('Please select or enter your education level.');
+  }
+  if (!input.photoFile) {
+    throw new Error('Please upload a clear student photograph (JPG, JPEG, or PNG, max 5 MB).');
+  }
+  if (!input.photoCheck || !input.photoCheck.passed || input.photoCheck.status === 'rejected') {
+    throw new Error(
+      'Student photograph verification failed. Please upload a clear front-facing photograph containing a visible human face.'
+    );
+  }
+
+  const whatsappDigits = whatsappNumber;
+  const preparedPhoto = await prepareAdmissionPhotoPayload(input.photoFile);
+
+  // Re-verify live demo class status
+  const demoRef = doc(db, 'demoClasses', input.demoClass.id);
+  const demoSnap = await getDoc(demoRef);
+  if (!demoSnap.exists()) {
+    throw new Error('This demo class is no longer available. Please refresh the page.');
+  }
+  const liveDemo = demoSnap.data() as Omit<DemoClass, 'id'>;
+  if (liveDemo.status !== 'published') {
+    throw new Error('This demo class is no longer open for registration.');
+  }
+
+  const cnicFormatted = formatCnic(cnicDigits);
+  const registrationId = `${input.demoClass.id}_${cnicDigits}`;
+  const photoUrl = `${DEMO_REG_PHOTO_SCHEME}${registrationId}`;
+  const photoStatus: PhotoVerificationStatus =
+    input.photoCheck.status === 'flagged' ? 'flagged' : 'pending_review';
+
+  const payload = {
+    registrationType: 'demo' as const,
+    demoClassId: input.demoClass.id,
+    courseName: liveDemo.courseName.slice(0, 120),
+    demoDate: liveDemo.demoDate,
+    startTime: liveDemo.startTime,
+    endTime: liveDemo.endTime,
+    studentName: fullName.slice(0, 120),
+    fullName: fullName.slice(0, 120),
+    fatherName: fatherName.slice(0, 120),
+    cnic: cnicFormatted,
+    cnicDigits,
+    whatsappNumber: whatsappNumber.slice(0, 24),
+    whatsappDigits,
+    dateOfBirth,
+    age: dobCheck.age,
+    education: education.slice(0, 120),
+    address: address.slice(0, 300),
+    emergencyContact: emergencyContact.slice(0, 24),
+    photoUrl,
+    photoStatus,
+    photoFlags: (input.photoCheck?.flagCodes || '').slice(0, 240),
+    photoQualitySummary: (
+      input.photoCheck?.summary ||
+      'Pending manual admin photo review. Does not confirm identity.'
+    ).slice(0, 400),
+    photoVerificationNote: '',
+    photoReuploadRequested: false,
+    status: 'pending' as const,
+    adminNote: '',
+  };
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'demoRegistrations', registrationId), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'demoRegistrationPhotos', registrationId), {
+      registrationId,
+      demoClassId: input.demoClass.id,
+      cnicDigits,
+      mimeType: preparedPhoto.mimeType,
+      size: preparedPhoto.size,
+      dataUrl: preparedPhoto.dataUrl,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    cacheDemoRegPhotoBlobUrl(registrationId, preparedPhoto.dataUrl);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const msg = err instanceof Error ? err.message : '';
+    if (
+      code === 'permission-denied' ||
+      code === 'already-exists' ||
+      msg.includes('permission-denied') ||
+      msg.includes('already-exists')
+    ) {
+      throw new Error(
+        `A demo class registration with CNIC ${cnicFormatted} for "${liveDemo.courseName}" already exists, or this demo class is no longer published.`
+      );
+    }
+    handleFirestoreError(err, OperationType.CREATE, `demoRegistrations/${registrationId}`);
+  }
+
+  return {
+    id: registrationId,
+    registration: { id: registrationId, ...payload },
+  };
+}
+
+export async function reviewDemoRegistrationPhoto(params: {
+  registrationId: string;
+  photoStatus: Extract<PhotoVerificationStatus, 'approved' | 'rejected' | 'reupload_requested'>;
+  note?: string;
+  reviewedBy: string;
+}): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'demoRegistrations', params.registrationId), {
+      photoStatus: params.photoStatus,
+      photoVerificationNote: (params.note || '').trim().slice(0, 400),
+      photoReuploadRequested: params.photoStatus === 'reupload_requested',
+      photoReviewedBy: params.reviewedBy.trim().slice(0, 128),
+      photoReviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `demoRegistrations/${params.registrationId}`);
+  }
+}
+
+export async function updateDemoRegistrationStatus(params: {
+  registrationId: string;
+  status: AdmissionStatus;
+  adminNote?: string;
+}): Promise<void> {
+  try {
+    const patch: Record<string, unknown> = {
+      status: params.status,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.adminNote !== undefined) {
+      patch.adminNote = params.adminNote.trim().slice(0, 500);
+    }
+    await updateDoc(doc(db, 'demoRegistrations', params.registrationId), patch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `demoRegistrations/${params.registrationId}`);
+  }
+}
+
+export async function updateDemoRegistrationDetails(params: {
+  registrationId: string;
+  fullName: string;
+  fatherName?: string;
+  whatsappNumber: string;
+  education?: string;
+  address?: string;
+  emergencyContact?: string;
+  status: AdmissionStatus;
+  adminNote?: string;
+}): Promise<void> {
+  const cleanName = params.fullName.trim().slice(0, 120);
+  const cleanPhone = params.whatsappNumber.trim().slice(0, 24);
+  const whatsappDigits = cleanPhone.replace(/\D/g, '').slice(0, 15);
+  try {
+    const patch: Record<string, unknown> = {
+      studentName: cleanName,
+      fullName: cleanName,
+      whatsappNumber: cleanPhone,
+      whatsappDigits,
+      status: params.status,
+      adminNote: (params.adminNote || '').trim().slice(0, 500),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.fatherName !== undefined) patch.fatherName = params.fatherName.trim().slice(0, 120);
+    if (params.education !== undefined) patch.education = params.education.trim().slice(0, 120);
+    if (params.address !== undefined) patch.address = params.address.trim().slice(0, 300);
+    if (params.emergencyContact !== undefined) {
+      patch.emergencyContact = params.emergencyContact.trim().slice(0, 24);
+    }
+    await updateDoc(doc(db, 'demoRegistrations', params.registrationId), patch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `demoRegistrations/${params.registrationId}`);
   }
 }
 
@@ -1097,6 +1442,11 @@ export async function registerForDemoClass(params: {
 export async function deleteDemoRegistrationDoc(registrationId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'demoRegistrations', registrationId));
+    try {
+      await deleteDoc(doc(db, 'demoRegistrationPhotos', registrationId));
+    } catch {
+      // Legacy quick registrations may not have a stored photo document
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `demoRegistrations/${registrationId}`);
   }

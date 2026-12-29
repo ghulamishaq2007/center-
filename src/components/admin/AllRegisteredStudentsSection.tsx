@@ -27,6 +27,7 @@ import {
   isValidStudentPhotoUrl,
   maskCnic,
 } from '../../lib/utils';
+import { formatDobDisplay, resolveDisplayAge } from '../../lib/validation';
 
 interface AllRegisteredStudentsSectionProps {
   students: Student[];
@@ -360,9 +361,22 @@ export function AllRegisteredStudentsSection({
                               {s.fullName.slice(0, 1).toUpperCase()}
                             </div>
                           )}
-                          <span className="font-semibold text-[#0B192C] whitespace-nowrap">
-                            {s.fullName}
-                          </span>
+                          <div className="min-w-0">
+                            <span className="font-semibold text-[#0B192C] whitespace-nowrap block">
+                              {s.fullName}
+                            </span>
+                            {(s.dateOfBirth || typeof s.age === 'number') && (
+                              <span className="text-[11px] font-mono text-slate-500 whitespace-nowrap block">
+                                {(() => {
+                                  const age = resolveDisplayAge(s.dateOfBirth, s.age);
+                                  const dobText = s.dateOfBirth ? formatDobDisplay(s.dateOfBirth) : '';
+                                  if (dobText && age !== null) return `${dobText} · ${age} yrs`;
+                                  if (dobText) return dobText;
+                                  return age !== null ? `${age} yrs` : '';
+                                })()}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </td>
                       <td className="px-4 py-3 font-mono text-xs font-semibold text-[#0B192C] whitespace-nowrap">

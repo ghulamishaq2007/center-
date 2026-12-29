@@ -3,10 +3,12 @@ import { db } from './firebase';
 import {
   ADMISSION_PHOTO_SCHEME,
   DEMO_IMAGE_SCHEME,
+  DEMO_REG_PHOTO_SCHEME,
   PAYMENT_FILE_SCHEME,
   SUBMISSION_FILE_SCHEME,
   getAdmissionPhotoId,
   getDemoImageId,
+  getDemoRegPhotoId,
   getPaymentFileId,
   getSubmissionFileId,
 } from './utils';
@@ -383,17 +385,29 @@ export function cacheDemoImageBlobUrl(demoClassId: string, dataUrl: string): voi
   blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
 }
 
+export function cacheDemoRegPhotoBlobUrl(registrationId: string, dataUrl: string): void {
+  const cacheKey = `demoReg:${registrationId}`;
+  const prev = blobUrlCache.get(cacheKey);
+  if (prev) URL.revokeObjectURL(prev);
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+}
+
 export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string> {
   const isPayment = fileUrl.startsWith(PAYMENT_FILE_SCHEME);
   const isSubmission = fileUrl.startsWith(SUBMISSION_FILE_SCHEME);
   const isAdmissionPhoto = fileUrl.startsWith(ADMISSION_PHOTO_SCHEME);
+  const isDemoRegPhoto = fileUrl.startsWith(DEMO_REG_PHOTO_SCHEME);
   const isDemoImage = fileUrl.startsWith(DEMO_IMAGE_SCHEME);
-  if (!isPayment && !isSubmission && !isAdmissionPhoto && !isDemoImage) return fileUrl;
+  if (!isPayment && !isSubmission && !isAdmissionPhoto && !isDemoRegPhoto && !isDemoImage) {
+    return fileUrl;
+  }
 
   const docId = isPayment
     ? getPaymentFileId(fileUrl)
     : isAdmissionPhoto
     ? getAdmissionPhotoId(fileUrl)
+    : isDemoRegPhoto
+    ? getDemoRegPhotoId(fileUrl)
     : isDemoImage
     ? getDemoImageId(fileUrl)
     : getSubmissionFileId(fileUrl);
@@ -404,6 +418,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? `payment:${docId}`
     : isAdmissionPhoto
     ? `admission:${docId}`
+    : isDemoRegPhoto
+    ? `demoReg:${docId}`
     : isDemoImage
     ? `demo:${docId}`
     : docId;
@@ -414,6 +430,8 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? 'paymentProofFiles'
     : isAdmissionPhoto
     ? 'admissionPhotos'
+    : isDemoRegPhoto
+    ? 'demoRegistrationPhotos'
     : isDemoImage
     ? 'demoClassImages'
     : 'submissionFiles';
@@ -427,7 +445,7 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
       throw new Error(
         isPayment
           ? 'Permission denied while accessing this payment screenshot. Verify your account has permission to view payment proofs.'
-          : isAdmissionPhoto
+          : isAdmissionPhoto || isDemoRegPhoto
           ? 'Permission denied while accessing this student picture.'
           : isDemoImage
           ? 'Unable to display this demo class image.'
@@ -437,7 +455,7 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     throw new Error(
       isPayment
         ? 'Unable to load the payment screenshot from the database. Please try again.'
-        : isAdmissionPhoto
+        : isAdmissionPhoto || isDemoRegPhoto
         ? 'Unable to load the student picture from the database. Please try again.'
         : isDemoImage
         ? 'Unable to load the demo class image from the database.'
@@ -448,7 +466,7 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     throw new Error(
       isPayment
         ? 'Payment screenshot file is missing from the database for this record.'
-        : isAdmissionPhoto
+        : isAdmissionPhoto || isDemoRegPhoto
         ? 'Student picture could not be found in the database.'
         : isDemoImage
         ? 'Demo class image could not be found.'

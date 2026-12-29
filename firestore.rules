@@ -140,7 +140,7 @@ service cloud.firestore {
           'instituteName', 'motto', 'defaultMonthlyFee', 'dueDayOfMonth',
           'jazzCashTitle', 'jazzCashNumber', 'easyPaisaTitle', 'easyPaisaNumber',
           'paymentInstructions', 'contactPhone', 'contactEmail', 'address',
-          'studentIdPrefix', 'updatedAt'
+          'studentIdPrefix', 'minAge', 'maxAge', 'updatedAt'
         ])
         && isStr(d.instituteName, 2, 120)
         && isStr(d.motto, 2, 200)
@@ -155,19 +155,42 @@ service cloud.firestore {
         && isStr(d.contactEmail, 0, 160)
         && isOptStr(d, 'address', 240)
         && isOptStr(d, 'studentIdPrefix', 16)
+        && (!('minAge' in d) || isNum(d.minAge, 1, 120))
+        && (!('maxAge' in d) || isNum(d.maxAge, 1, 120))
+        && (!('minAge' in d) || !('maxAge' in d) || d.maxAge >= d.minAge)
         && d.updatedAt is timestamp;
     }
 
     function isValidPublicInfo(d) {
       return d.keys().hasAll(['instituteName', 'motto', 'contactPhone', 'contactEmail', 'updatedAt'])
-        && d.keys().hasOnly(['instituteName', 'motto', 'contactPhone', 'contactEmail', 'address', 'supportHours', 'updatedAt'])
+        && d.keys().hasOnly(['instituteName', 'motto', 'contactPhone', 'contactEmail', 'address', 'supportHours', 'minAge', 'maxAge', 'updatedAt'])
         && isStr(d.instituteName, 2, 120)
         && isStr(d.motto, 2, 200)
         && isStr(d.contactPhone, 0, 40)
         && isStr(d.contactEmail, 0, 160)
         && isOptStr(d, 'address', 240)
         && isOptStr(d, 'supportHours', 100)
+        && (!('minAge' in d) || isNum(d.minAge, 1, 120))
+        && (!('maxAge' in d) || isNum(d.maxAge, 1, 120))
+        && (!('minAge' in d) || !('maxAge' in d) || d.maxAge >= d.minAge)
         && d.updatedAt is timestamp;
+    }
+
+    function isAgeEligible(age) {
+      return isNum(age, 1, 120) && (
+        (!exists(/databases/$(database)/documents/publicInfo/institute) && age >= 10 && age <= 65)
+        || (
+          exists(/databases/$(database)/documents/publicInfo/institute)
+          && (
+            (!('minAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age >= 10)
+            || (('minAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age >= get(/databases/$(database)/documents/publicInfo/institute).data.minAge)
+          )
+          && (
+            (!('maxAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age <= 65)
+            || (('maxAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age <= get(/databases/$(database)/documents/publicInfo/institute).data.maxAge)
+          )
+        )
+      );
     }
 
     function isValidCourse(d) {
@@ -235,21 +258,35 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
-          'courseId', 'courseName', 'courseFee', 'education', 'address', 'photoUrl',
+          'registrationType', 'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
+          'dateOfBirth', 'age',
+          'courseId', 'courseName', 'courseFee', 'education', 'address', 'emergencyContact', 'photoUrl',
+          'photoStatus', 'photoFlags', 'photoQualitySummary', 'photoVerificationNote',
+          'photoReuploadRequested', 'photoReviewedBy', 'photoReviewedAt',
           'status', 'adminNote', 'convertedStudentId', 'createdAt', 'updatedAt'
         ])
+        && (!('registrationType' in d) || d.registrationType in ['course', 'demo'])
         && isStr(d.fullName, 2, 120)
         && isStr(d.fatherName, 2, 120)
         && isStr(d.cnic, 13, 20) && d.cnic.matches('^[0-9\\-]{13,15}$')
         && isStr(d.cnicDigits, 13, 13) && d.cnicDigits.matches('^[0-9]{13}$')
         && isStr(d.whatsappNumber, 7, 24)
+        && (!('dateOfBirth' in d) || (isStr(d.dateOfBirth, 10, 10) && d.dateOfBirth.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))
+        && (!('age' in d) || isNum(d.age, 1, 120))
         && isValidId(d.courseId)
         && isStr(d.courseName, 2, 120)
         && isNum(d.courseFee, 0, 500000)
         && isStr(d.education, 2, 120)
         && isOptStr(d, 'address', 300)
+        && isOptStr(d, 'emergencyContact', 24)
         && (!('photoUrl' in d) || isSafeStudentPhotoUrl(d.photoUrl, 300))
+        && (!('photoStatus' in d) || d.photoStatus in ['pending_review', 'flagged', 'approved', 'rejected', 'reupload_requested'])
+        && isOptStr(d, 'photoFlags', 240)
+        && isOptStr(d, 'photoQualitySummary', 400)
+        && isOptStr(d, 'photoVerificationNote', 400)
+        && isOptBool(d, 'photoReuploadRequested')
+        && isOptStr(d, 'photoReviewedBy', 128)
+        && (!('photoReviewedAt' in d) || d.photoReviewedAt is timestamp || d.photoReviewedAt == null)
         && d.status in ['pending', 'contacted', 'approved', 'rejected', 'archived']
         && isOptStr(d, 'adminNote', 500)
         && isOptStr(d, 'convertedStudentId', 32)
@@ -268,7 +305,8 @@ service cloud.firestore {
           'studentId', 'authUid', 'fullName', 'fatherName', 'cnic', 'cnicDigits',
           'loginEmail', 'phone', 'courseId', 'courseName', 'batchId', 'batchName',
           'classTiming', 'admissionDate', 'monthlyFee', 'discount', 'scholarshipNote',
-          'netMonthlyFee', 'photoUrl', 'status', 'deactivatedReason', 'deactivatedAt',
+          'netMonthlyFee', 'photoUrl', 'dateOfBirth', 'age', 'whatsappNumber', 'registrationType',
+          'status', 'deactivatedReason', 'deactivatedAt',
           'mustChangePassword', 'passwordResetAt', 'passwordResetBy',
           'createdAt', 'updatedAt'
         ])
@@ -291,6 +329,10 @@ service cloud.firestore {
         && isOptStr(d, 'scholarshipNote', 200)
         && isNum(d.netMonthlyFee, 0, 500000)
         && (!( 'photoUrl' in d ) || isSafeStudentPhotoUrl(d.photoUrl, 300))
+        && (!('dateOfBirth' in d) || (isStr(d.dateOfBirth, 0, 10) && (d.dateOfBirth == '' || d.dateOfBirth.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))))
+        && (!('age' in d) || isNum(d.age, 0, 120))
+        && isOptStr(d, 'whatsappNumber', 24)
+        && (!('registrationType' in d) || d.registrationType in ['course', 'demo'])
         && d.status in ['active', 'inactive']
         && isOptStr(d, 'deactivatedReason', 240)
         && (!('deactivatedAt' in d) || d.deactivatedAt is timestamp || d.deactivatedAt == null)
@@ -660,15 +702,71 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
+    function isSafeDemoRegPhotoUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-demo-reg-photo://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
+    function isValidDemoRegistrationPhoto(d) {
+      return d.keys().hasAll(['registrationId', 'demoClassId', 'cnicDigits', 'mimeType', 'size', 'dataUrl', 'createdAt'])
+        && d.keys().hasOnly(['registrationId', 'demoClassId', 'cnicDigits', 'mimeType', 'size', 'dataUrl', 'createdAt'])
+        && isValidId(d.registrationId)
+        && isValidId(d.demoClassId)
+        && isStr(d.cnicDigits, 13, 13) && d.cnicDigits.matches('^[0-9]{13}$')
+        && d.mimeType in ['image/jpeg', 'image/png']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,'
+        )
+        && d.createdAt is timestamp;
+    }
+
     function isValidDemoRegistration(d) {
       return d.keys().hasAll(['demoClassId', 'courseName', 'studentName', 'whatsappNumber', 'whatsappDigits', 'createdAt'])
-        && d.keys().hasOnly(['demoClassId', 'courseName', 'studentName', 'whatsappNumber', 'whatsappDigits', 'createdAt'])
+        && d.keys().hasOnly([
+          'registrationType', 'demoClassId', 'courseName', 'demoDate', 'startTime', 'endTime',
+          'studentName', 'fullName', 'fatherName', 'cnic', 'cnicDigits',
+          'whatsappNumber', 'whatsappDigits', 'dateOfBirth', 'age', 'education', 'address', 'emergencyContact',
+          'photoUrl', 'photoStatus', 'photoFlags', 'photoQualitySummary',
+          'photoVerificationNote', 'photoReuploadRequested', 'photoReviewedBy', 'photoReviewedAt',
+          'status', 'adminNote', 'createdAt', 'updatedAt'
+        ])
+        && (!('registrationType' in d) || d.registrationType == 'demo')
         && isValidId(d.demoClassId)
         && isStr(d.courseName, 2, 120)
+        && isOptStr(d, 'demoDate', 10)
+        && isOptStr(d, 'startTime', 5)
+        && isOptStr(d, 'endTime', 5)
         && isStr(d.studentName, 2, 120)
+        && isOptStr(d, 'fullName', 120)
+        && isOptStr(d, 'fatherName', 120)
+        && (!('cnic' in d) || (isStr(d.cnic, 13, 20) && d.cnic.matches('^[0-9\\-]{13,15}$')))
+        && (!('cnicDigits' in d) || (isStr(d.cnicDigits, 13, 13) && d.cnicDigits.matches('^[0-9]{13}$')))
         && isStr(d.whatsappNumber, 7, 24)
         && isStr(d.whatsappDigits, 7, 15) && d.whatsappDigits.matches('^[0-9]{7,15}$')
-        && d.createdAt is timestamp;
+        && (!('dateOfBirth' in d) || (isStr(d.dateOfBirth, 10, 10) && d.dateOfBirth.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))
+        && (!('age' in d) || isNum(d.age, 1, 120))
+        && isOptStr(d, 'education', 120)
+        && isOptStr(d, 'address', 300)
+        && isOptStr(d, 'emergencyContact', 24)
+        && (!('photoUrl' in d) || isSafeDemoRegPhotoUrl(d.photoUrl, 300))
+        && (!('photoStatus' in d) || d.photoStatus in ['pending_review', 'flagged', 'approved', 'rejected', 'reupload_requested'])
+        && isOptStr(d, 'photoFlags', 240)
+        && isOptStr(d, 'photoQualitySummary', 400)
+        && isOptStr(d, 'photoVerificationNote', 400)
+        && isOptBool(d, 'photoReuploadRequested')
+        && isOptStr(d, 'photoReviewedBy', 128)
+        && (!('photoReviewedAt' in d) || d.photoReviewedAt is timestamp || d.photoReviewedAt == null)
+        && (!('status' in d) || d.status in ['pending', 'contacted', 'approved', 'rejected', 'archived'])
+        && isOptStr(d, 'adminNote', 500)
+        && d.createdAt is timestamp
+        && (!('updatedAt' in d) || d.updatedAt is timestamp);
     }
 
     // ---------- Collection Rules ----------
@@ -1130,32 +1228,61 @@ service cloud.firestore {
       allow delete: if isValidId(messageId) && isOwner();
     }
 
-    // 16. Course admission applications (public create with atomic duplicate guard; PII read restricted to Owner/permitted staff)
+    // 16. Course admission & demo class registration applications (public create with atomic duplicate guard; PII read restricted to Owner/permitted staff)
     match /admissions/{admissionId} {
       allow get, list: if hasPerm('viewStudents') || hasPerm('addStudents');
       allow create: if isValidId(admissionId)
         && isValidAdmission(incoming())
-        && admissionId == incoming().cnicDigits + '_' + incoming().courseId
+        && (
+          (
+            (!('registrationType' in incoming()) || incoming().registrationType == 'course')
+            && admissionId == incoming().cnicDigits + '_' + incoming().courseId
+            && (
+              !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
+              get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
+            )
+          ) ||
+          (
+            ('registrationType' in incoming()) && incoming().registrationType == 'demo'
+            && admissionId == incoming().cnicDigits + '_' + incoming().courseId + '_demo'
+            && incoming().courseFee == 0
+          )
+        )
         && !exists(/databases/$(database)/documents/admissions/$(admissionId))
+        && incoming().whatsappNumber.matches('^03[0-9]{9}$')
+        && (!('emergencyContact' in incoming()) || incoming().emergencyContact == '' || incoming().emergencyContact.matches('^03[0-9]{9}$'))
+        && ('dateOfBirth' in incoming())
+        && ('age' in incoming())
+        && isAgeEligible(incoming().age)
         && incoming().status == 'pending'
+        && (!('photoStatus' in incoming()) || incoming().photoStatus in ['pending_review', 'flagged'])
+        && (!('photoReuploadRequested' in incoming()) || incoming().photoReuploadRequested == false)
+        && !('photoReviewedBy' in incoming())
+        && !('photoReviewedAt' in incoming())
+        && (!('photoVerificationNote' in incoming()) || incoming().photoVerificationNote == '')
         && (!('convertedStudentId' in incoming()) || incoming().convertedStudentId == '')
         && (!('adminNote' in incoming()) || incoming().adminNote == '')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
-        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
-        && (
-          !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
-          get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
-        );
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
       allow update: if isValidId(admissionId)
         && (hasPerm('addStudents') || hasPerm('editStudents'))
         && isValidAdmission(incoming())
         && incoming().cnicDigits == existing().cnicDigits
         && incoming().courseId == existing().courseId
+        && (
+          (!('registrationType' in existing()) && !('registrationType' in incoming())) ||
+          (('registrationType' in existing()) && ('registrationType' in incoming()) && incoming().registrationType == existing().registrationType)
+        )
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'fatherName', 'whatsappNumber', 'education', 'address', 'status', 'adminNote', 'convertedStudentId', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'fatherName', 'whatsappNumber', 'education', 'address', 'emergencyContact',
+          'status', 'adminNote', 'convertedStudentId',
+          'photoStatus', 'photoVerificationNote', 'photoReuploadRequested', 'photoReviewedBy', 'photoReviewedAt',
+          'updatedAt'
+        ]);
       allow delete: if isValidId(admissionId) && (
         isOwner() ||
         (
@@ -1165,7 +1292,7 @@ service cloud.firestore {
       );
     }
 
-    // 16b. Student admission pictures (public atomic create paired with admissions doc; private read to admins/enrolled student)
+    // 16b. Student admission & demo registration pictures (public atomic create paired with admissions doc; private read to admins/enrolled student)
     match /admissionPhotos/{admissionId} {
       allow get: if isValidId(admissionId) && (
         hasPerm('viewStudents') ||
@@ -1181,16 +1308,21 @@ service cloud.firestore {
       allow create: if isValidId(admissionId)
         && isValidAdmissionPhoto(incoming())
         && incoming().admissionId == admissionId
-        && admissionId == incoming().cnicDigits + '_' + incoming().courseId
+        && (
+          (
+            admissionId == incoming().cnicDigits + '_' + incoming().courseId
+            && (
+              !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
+              get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
+            )
+          ) ||
+          admissionId == incoming().cnicDigits + '_' + incoming().courseId + '_demo'
+        )
         && !exists(/databases/$(database)/documents/admissionPhotos/$(admissionId))
         && existsAfter(/databases/$(database)/documents/admissions/$(admissionId))
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
-        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
-        && (
-          !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
-          get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
-        );
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
       allow update: if false;
       allow delete: if isValidId(admissionId) && (
         isOwner() ||
@@ -1243,18 +1375,75 @@ service cloud.firestore {
       allow delete: if isValidId(demoClassId) && hasPerm('manageBatches');
     }
 
-    // 18. Free Demo Class Registrations (public create for published demo classes; PII read strictly restricted to admins)
+    // 18. Free Demo Class Registrations (public create for published demo classes; full registrations keyed by demoClassId_cnicDigits; PII read/update/delete strictly restricted to admins)
     match /demoRegistrations/{registrationId} {
-      allow get, list: if hasPerm('manageBatches') || hasPerm('viewStudents');
+      allow get, list: if hasPerm('manageBatches') || hasPerm('viewStudents') || hasPerm('addStudents');
       allow create: if isValidId(registrationId)
         && isValidDemoRegistration(incoming())
-        && registrationId == incoming().demoClassId + '_' + incoming().whatsappDigits
+        && (
+          (
+            ('cnicDigits' in incoming())
+            && registrationId == incoming().demoClassId + '_' + incoming().cnicDigits
+            && ('fullName' in incoming()) && incoming().fullName.size() >= 2
+            && ('fatherName' in incoming()) && incoming().fatherName.size() >= 2
+            && ('education' in incoming()) && incoming().education.size() >= 2
+            && incoming().whatsappNumber.matches('^03[0-9]{9}$')
+            && incoming().whatsappDigits.matches('^03[0-9]{9}$')
+            && ('emergencyContact' in incoming()) && incoming().emergencyContact.matches('^03[0-9]{9}$')
+            && ('dateOfBirth' in incoming())
+            && ('age' in incoming())
+            && isAgeEligible(incoming().age)
+            && incoming().status == 'pending'
+            && (!('photoStatus' in incoming()) || incoming().photoStatus in ['pending_review', 'flagged'])
+            && (!('photoReuploadRequested' in incoming()) || incoming().photoReuploadRequested == false)
+            && !('photoReviewedBy' in incoming())
+            && !('photoReviewedAt' in incoming())
+            && (!('photoVerificationNote' in incoming()) || incoming().photoVerificationNote == '')
+            && (!('adminNote' in incoming()) || incoming().adminNote == '')
+            && ('updatedAt' in incoming()) && incoming().updatedAt == request.time
+          ) || (
+            !('cnicDigits' in incoming())
+            && registrationId == incoming().demoClassId + '_' + incoming().whatsappDigits
+          )
+        )
         && !exists(/databases/$(database)/documents/demoRegistrations/$(registrationId))
         && exists(/databases/$(database)/documents/demoClasses/$(incoming().demoClassId))
         && get(/databases/$(database)/documents/demoClasses/$(incoming().demoClassId)).data.status == 'published'
         && incoming().createdAt == request.time;
+      allow update: if isValidId(registrationId)
+        && (hasPerm('manageBatches') || hasPerm('addStudents') || hasPerm('editStudents'))
+        && isValidDemoRegistration(incoming())
+        && incoming().demoClassId == existing().demoClassId
+        && incoming().createdAt == existing().createdAt
+        && (!('cnicDigits' in existing()) || incoming().cnicDigits == existing().cnicDigits)
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentName', 'fullName', 'fatherName', 'whatsappNumber', 'whatsappDigits',
+          'education', 'address', 'emergencyContact',
+          'status', 'adminNote',
+          'photoStatus', 'photoVerificationNote', 'photoReuploadRequested', 'photoReviewedBy', 'photoReviewedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(registrationId) && (hasPerm('manageBatches') || hasPerm('editStudents') || isOwner());
+    }
+
+    // 18b. Student photographs for Free Demo Class registrations (atomic create paired with demoRegistrations doc; private read to admins only)
+    match /demoRegistrationPhotos/{registrationId} {
+      allow get: if isValidId(registrationId) && (
+        hasPerm('manageBatches') || hasPerm('viewStudents') || hasPerm('addStudents')
+      );
+      allow list: if false;
+      allow create: if isValidId(registrationId)
+        && isValidDemoRegistrationPhoto(incoming())
+        && incoming().registrationId == registrationId
+        && registrationId == incoming().demoClassId + '_' + incoming().cnicDigits
+        && !exists(/databases/$(database)/documents/demoRegistrationPhotos/$(registrationId))
+        && existsAfter(/databases/$(database)/documents/demoRegistrations/$(registrationId))
+        && exists(/databases/$(database)/documents/demoClasses/$(incoming().demoClassId))
+        && get(/databases/$(database)/documents/demoClasses/$(incoming().demoClassId)).data.status == 'published'
+        && incoming().createdAt == request.time;
       allow update: if false;
-      allow delete: if isValidId(registrationId) && hasPerm('manageBatches');
+      allow delete: if isValidId(registrationId) && (hasPerm('manageBatches') || hasPerm('editStudents') || isOwner());
     }
   }
 }

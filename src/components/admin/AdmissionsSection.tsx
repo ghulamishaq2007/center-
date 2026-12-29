@@ -17,14 +17,22 @@ import {
   SubmissionFileViewer,
 } from '../SubmissionFileLink';
 import { ConfirmActionModal } from './ConfirmActionModal';
+import { PhotoVerificationControls } from './PhotoVerificationControls';
 import {
   deleteAdmissionDoc,
   updateAdmissionDetails,
   updateAdmissionStatus,
 } from '../../lib/firestoreService';
+import { getPhotoStatusMeta } from '../../lib/photoVerification';
 import { logStaffActivity, type AuditActor } from '../../lib/staffService';
-import type { AdmissionApplication, AdmissionStatus, Course } from '../../lib/types';
+import type {
+  AdmissionApplication,
+  AdmissionStatus,
+  Course,
+  PhotoVerificationStatus,
+} from '../../lib/types';
 import { formatPKR, isValidStudentPhotoUrl } from '../../lib/utils';
+import { formatDobDisplay, resolveDisplayAge } from '../../lib/validation';
 
 const STATUS_META: Record<AdmissionStatus, { label: string; className: string }> = {
   pending: {
@@ -85,6 +93,7 @@ export function AdmissionsSection({
   const [search, setSearch] = useState('');
   const [courseFilter, setCourseFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'ALL' | AdmissionStatus>('ACTIVE');
+  const [photoFilter, setPhotoFilter] = useState<'ALL' | PhotoVerificationStatus>('ALL');
 
   // Detail & Edit modal state
   const [selected, setSelected] = useState<AdmissionApplication | null>(null);
@@ -118,9 +127,14 @@ export function AdmissionsSection({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return admissions.filter((a) => {
+      if ((a.registrationType || 'course') !== 'course') return false;
       if (courseFilter !== 'ALL' && a.courseId !== courseFilter) return false;
       if (statusFilter === 'ACTIVE' && a.status === 'archived') return false;
       if (statusFilter !== 'ALL' && statusFilter !== 'ACTIVE' && a.status !== statusFilter) return false;
+      if (photoFilter !== 'ALL') {
+        const effPhoto = a.photoStatus || 'pending_review';
+        if (effPhoto !== photoFilter) return false;
+      }
       if (!q) return true;
       return (
         a.fullName.toLowerCase().includes(q) ||
@@ -131,7 +145,7 @@ export function AdmissionsSection({
         a.courseName.toLowerCase().includes(q)
       );
     });
-  }, [admissions, search, courseFilter, statusFilter]);
+  }, [admissions, search, courseFilter, statusFilter, photoFilter]);
 
   const openDetails = (app: AdmissionApplication, startEdit = false) => {
     setSelected(app);
@@ -296,6 +310,18 @@ export function AdmissionsSection({
           <option value="rejected">Rejected</option>
           <option value="archived">Archived</option>
         </select>
+        <select
+          value={photoFilter}
+          onChange={(e) => setPhotoFilter(e.target.value as 'ALL' | PhotoVerificationStatus)}
+          className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+        >
+          <option value="ALL">All Photo States</option>
+          <option value="flagged">Flagged for Review</option>
+          <option value="pending_review">Pending Photo Review</option>
+          <option value="reupload_requested">New Photo Requested</option>
+          <option value="approved">Photo Approved</option>
+          <option value="rejected">Photo Rejected</option>
+        </select>
       </div>
 
       {/* Table */}
@@ -315,6 +341,7 @@ export function AdmissionsSection({
                   <th className="px-4 py-3 font-medium">Selected Course</th>
                   <th className="px-4 py-3 font-medium">CNIC / B-Form</th>
                   <th className="px-4 py-3 font-medium">WhatsApp</th>
+                  <th className="px-4 py-3 font-medium">Photo</th>
                   <th className="px-4 py-3 font-medium">Status</th>
                   <th className="px-4 py-3 font-medium text-right">Actions</th>
                 </tr>
@@ -322,6 +349,7 @@ export function AdmissionsSection({
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((app) => {
                   const meta = STATUS_META[app.status] || STATUS_META.pending;
+                  const photoMeta = getPhotoStatusMeta(app.photoStatus);
                   const canDeleteApp = isOwner || (canDelete && !app.convertedStudentId);
                   return (
                     <tr key={app.id} className="hover:bg-slate-50/70">
@@ -360,6 +388,13 @@ export function AdmissionsSection({
                       <td className="px-4 py-3 font-mono text-xs text-slate-700">{app.cnic}</td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-700">
                         {app.whatsappNumber}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${photoMeta.className}`}
+                        >
+                          {photoMeta.label}
+                        </span>
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-col items-start gap-1">
@@ -417,6 +452,7 @@ export function AdmissionsSection({
                             </button>
                           )}
                           {canAddStudents &&
+                            (app.registrationType || 'course') === 'course' &&
                             app.status === 'approved' &&
                             !app.convertedStudentId && (
                               <button
@@ -509,48 +545,15 @@ export function AdmissionsSection({
               </div>
             ) : (
               <div className="space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4">
-                  {isValidStudentPhotoUrl(selected.photoUrl) ? (
-                    <button
-                      type="button"
-                      onClick={() => setFullPhotoApp(selected)}
-                      className="w-24 h-24 rounded-xl overflow-hidden border border-slate-300 bg-white shrink-0 hover:ring-2 hover:ring-[#1D4ED8]/40"
-                      title="Click to view full-size picture"
-                    >
-                      <SubmissionFileThumb
-                        fileUrl={selected.photoUrl}
-                        alt={selected.fullName}
-                        className="w-full h-full object-cover"
-                      />
-                    </button>
-                  ) : (
-                    <div className="w-24 h-24 rounded-xl bg-slate-200 text-slate-600 text-xl font-bold flex items-center justify-center shrink-0">
-                      {selected.fullName.slice(0, 1).toUpperCase()}
-                    </div>
-                  )}
-                  <div className="space-y-1.5">
-                    <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                      Student Picture
-                    </p>
-                    {isValidStudentPhotoUrl(selected.photoUrl) ? (
-                      <>
-                        <p className="text-xs text-slate-600">Uploaded with admission application</p>
-                        <button
-                          type="button"
-                          onClick={() => setFullPhotoApp(selected)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] bg-white hover:bg-blue-50 border border-blue-200 rounded-lg"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          View Full Size
-                        </button>
-                      </>
-                    ) : (
-                      <p className="text-xs text-slate-500">
-                        No picture attached (submitted before photo upload was added).
-                      </p>
-                    )}
-                  </div>
-                </div>
+                <PhotoVerificationControls
+                  application={selected}
+                  canManage={canManage}
+                  actor={actor}
+                  onViewFullSize={(app) => setFullPhotoApp(app)}
+                  onUpdated={(patch) => setSelected((prev) => (prev ? { ...prev, ...patch } : prev))}
+                  onRefresh={onRefresh}
+                  onToast={onToast}
+                />
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl p-4">
                   <div>
@@ -569,6 +572,27 @@ export function AdmissionsSection({
                   <p className="text-xs text-slate-500">WhatsApp Number</p>
                   <p className="font-mono text-[#0B192C]">{selected.whatsappNumber}</p>
                 </div>
+                <div>
+                  <p className="text-xs text-slate-500">Date of Birth</p>
+                  <p className="font-mono text-[#0B192C]">
+                    {selected.dateOfBirth ? formatDobDisplay(selected.dateOfBirth) : 'Not recorded'}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Age</p>
+                  <p className="font-mono font-semibold text-[#0B192C]">
+                    {(() => {
+                      const age = resolveDisplayAge(selected.dateOfBirth, selected.age);
+                      return age !== null ? `${age} years` : '—';
+                    })()}
+                  </p>
+                </div>
+                {selected.emergencyContact && (
+                  <div>
+                    <p className="text-xs text-slate-500">Emergency Contact</p>
+                    <p className="font-mono text-[#0B192C]">{selected.emergencyContact}</p>
+                  </div>
+                )}
                 <div>
                   <p className="text-xs text-slate-500">Selected Course</p>
                   <p className="font-medium text-[#0B192C]">{selected.courseName}</p>
@@ -711,6 +735,7 @@ export function AdmissionsSection({
                   </button>
                 )}
                 {canAddStudents &&
+                  (selected.registrationType || 'course') === 'course' &&
                   selected.status === 'approved' &&
                   !selected.convertedStudentId && (
                     <button

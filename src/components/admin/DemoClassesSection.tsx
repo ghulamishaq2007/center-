@@ -509,6 +509,7 @@ export function DemoClassesSection({ auditActor, showToast }: DemoClassesSection
                         <tr>
                           <th className="px-4 py-3 font-medium">Student Name</th>
                           <th className="px-4 py-3 font-medium">WhatsApp Number</th>
+                          <th className="px-4 py-3 font-medium">Status</th>
                           <th className="px-4 py-3 font-medium">Registered At</th>
                           <th className="px-4 py-3 font-medium text-right">Actions</th>
                         </tr>
@@ -517,12 +518,17 @@ export function DemoClassesSection({ auditActor, showToast }: DemoClassesSection
                         {regs.map((reg) => (
                           <tr key={reg.id}>
                             <td className="px-4 py-3 font-semibold text-[#0B192C]">
-                              {reg.studentName}
+                              {reg.fullName || reg.studentName}
                             </td>
                             <td className="px-4 py-3 font-mono text-xs text-slate-700">
                               <span className="inline-flex items-center gap-1.5">
                                 <Phone className="w-3.5 h-3.5 text-emerald-600" />
                                 {reg.whatsappNumber}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3">
+                              <span className="text-[11px] font-semibold capitalize px-2 py-0.5 rounded border bg-slate-50 text-slate-700 border-slate-200">
+                                {reg.status || 'pending'}
                               </span>
                             </td>
                             <td className="px-4 py-3 text-xs text-slate-500">
@@ -716,7 +722,7 @@ export function DemoClassesSection({ auditActor, showToast }: DemoClassesSection
           </div>
 
           <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
-            Free Demo Class: Visitors can register with just their Name and WhatsApp Number — no fee or payment option will be shown.
+            Free Demo Class: Visitors register using the complete student registration form (including CNIC, WhatsApp, Emergency Contact, Education, and Student Photograph) with no fee or payment option. Review all submissions under Demo Registrations.
           </div>
 
           {formError && (

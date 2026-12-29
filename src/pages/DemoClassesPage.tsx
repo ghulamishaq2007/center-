@@ -8,11 +8,11 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState } from 'react';
+import { AdmissionModal } from '../components/AdmissionModal';
 import { BrandMark } from '../components/BrandMark';
-import { Modal } from '../components/Modal';
 import { SubmissionFileThumb } from '../components/SubmissionFileLink';
-import { registerForDemoClass, subscribePublicDemoClasses } from '../lib/firestoreService';
+import { subscribePublicDemoClasses } from '../lib/firestoreService';
 import type { AppRoute, DemoClass } from '../lib/types';
 import {
   COURSE_IMAGES,
@@ -27,14 +27,7 @@ export function DemoClassesPage({ onNavigate }: { onNavigate: (route: AppRoute) 
   const [demoClasses, setDemoClasses] = useState<DemoClass[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
-
-  // Registration modal state
   const [selectedDemo, setSelectedDemo] = useState<DemoClass | null>(null);
-  const [studentName, setStudentName] = useState('');
-  const [whatsappNumber, setWhatsappNumber] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [formError, setFormError] = useState('');
-  const [regSuccess, setRegSuccess] = useState<{ studentName: string; courseName: string } | null>(null);
 
   useEffect(() => {
     const unsub = subscribePublicDemoClasses(
@@ -50,61 +43,6 @@ export function DemoClassesPage({ onNavigate }: { onNavigate: (route: AppRoute) 
     );
     return () => unsub();
   }, []);
-
-  const openRegisterModal = (demo: DemoClass) => {
-    setSelectedDemo(demo);
-    setStudentName('');
-    setWhatsappNumber('');
-    setFormError('');
-    setRegSuccess(null);
-  };
-
-  const closeRegisterModal = () => {
-    setSelectedDemo(null);
-    setFormError('');
-    setRegSuccess(null);
-  };
-
-  const handleRegisterSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!selectedDemo) return;
-    setFormError('');
-
-    const cleanName = studentName.trim();
-    const cleanPhone = whatsappNumber.trim();
-    const digits = cleanPhone.replace(/\D/g, '');
-
-    if (cleanName.length < 2) {
-      setFormError('Please enter your full name.');
-      return;
-    }
-    if (digits.length < 7 || digits.length > 15) {
-      setFormError('Please enter a valid WhatsApp number.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await registerForDemoClass({
-        demoClassId: selectedDemo.id,
-        courseName: selectedDemo.courseName,
-        studentName: cleanName,
-        whatsappNumber: cleanPhone,
-      });
-      setRegSuccess({
-        studentName: cleanName,
-        courseName: selectedDemo.courseName,
-      });
-      setStudentName('');
-      setWhatsappNumber('');
-    } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : 'Unable to complete registration. Please try again.'
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
@@ -286,10 +224,10 @@ export function DemoClassesPage({ onNavigate }: { onNavigate: (route: AppRoute) 
 
                         <button
                           type="button"
-                          onClick={() => openRegisterModal(demo)}
+                          onClick={() => setSelectedDemo(demo)}
                           className="mt-5 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors"
                         >
-                          Join / Register
+                          Register for Free Demo Class
                           <ArrowRight className="w-4 h-4" />
                         </button>
                       </div>
@@ -302,121 +240,13 @@ export function DemoClassesPage({ onNavigate }: { onNavigate: (route: AppRoute) 
         </section>
       </main>
 
-      {/* Demo Registration Modal */}
-      <Modal
+      {/* Complete Demo Class Registration Form reusing AdmissionModal */}
+      <AdmissionModal
         open={Boolean(selectedDemo)}
-        onClose={closeRegisterModal}
-        title={regSuccess ? 'Registration Confirmed' : 'Register for Free Demo Class'}
-        subtitle={
-          selectedDemo
-            ? `${selectedDemo.courseName} · ${formatDemoDate(selectedDemo.demoDate)}`
-            : undefined
-        }
-        size="sm"
-      >
-        {selectedDemo && regSuccess ? (
-          <div className="space-y-4 text-center py-2">
-            <div className="w-12 h-12 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center mx-auto">
-              <CheckCircle2 className="w-6 h-6" />
-            </div>
-            <div>
-              <h3 className="font-display text-lg font-bold text-[#0B192C]">
-                You&apos;re Registered!
-              </h3>
-              <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-                Thank you, <span className="font-semibold text-[#0B192C]">{regSuccess.studentName}</span>.
-                Your free seat for{' '}
-                <span className="font-semibold text-[#0B192C]">{regSuccess.courseName}</span> has
-                been saved. Our team will contact you on WhatsApp with the class details.
-              </p>
-            </div>
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 space-y-1">
-              <p>
-                <span className="font-medium text-[#0B192C]">Date:</span>{' '}
-                {formatDemoDate(selectedDemo.demoDate)}
-              </p>
-              <p>
-                <span className="font-medium text-[#0B192C]">Timing:</span>{' '}
-                {formatDemoTimeRange(selectedDemo.startTime, selectedDemo.endTime)}
-              </p>
-              <p className="font-semibold text-emerald-700">Free Demo Class — No Fee Required</p>
-            </div>
-            <button
-              type="button"
-              onClick={closeRegisterModal}
-              className="w-full py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors"
-            >
-              Done
-            </button>
-          </div>
-        ) : selectedDemo ? (
-          <form onSubmit={handleRegisterSubmit} className="space-y-4">
-            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex items-start justify-between gap-3">
-              <div className="text-xs text-slate-600 space-y-1">
-                <p className="text-sm font-semibold text-[#0B192C]">{selectedDemo.courseName}</p>
-                <p>{formatDemoDate(selectedDemo.demoDate)}</p>
-                <p>{formatDemoTimeRange(selectedDemo.startTime, selectedDemo.endTime)}</p>
-              </div>
-              <span className="text-[11px] font-semibold px-2.5 py-1 rounded border bg-emerald-50 text-emerald-800 border-emerald-200 shrink-0">
-                Free Demo
-              </span>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
-                Student Name *
-              </label>
-              <input
-                type="text"
-                required
-                maxLength={120}
-                value={studentName}
-                onChange={(e) => setStudentName(e.target.value)}
-                placeholder="Enter your full name"
-                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/25 focus:border-[#1D4ED8]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-[#0B192C] mb-1.5">
-                WhatsApp Number *
-              </label>
-              <input
-                type="tel"
-                required
-                maxLength={24}
-                value={whatsappNumber}
-                onChange={(e) => setWhatsappNumber(e.target.value)}
-                placeholder="e.g. 03001234567"
-                className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/25 focus:border-[#1D4ED8]"
-              />
-            </div>
-
-            {formError && (
-              <div className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg">
-                {formError}
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={closeRegisterModal}
-                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
-              >
-                {submitting ? 'Registering...' : 'Register for Free'}
-              </button>
-            </div>
-          </form>
-        ) : null}
-      </Modal>
+        demoClass={selectedDemo}
+        defaultRegistrationType="demo"
+        onClose={() => setSelectedDemo(null)}
+      />
 
       {/* Simple Footer matching HomePage palette */}
       <footer className="bg-[#0B192C] text-slate-300 py-8 border-t border-slate-800">

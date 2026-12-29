@@ -94,6 +94,7 @@ import {
   isValidSubmissionFileUrl,
   maskCnic,
 } from '../lib/utils';
+import { formatDobDisplay, resolveDisplayAge } from '../lib/validation';
 
 function getNotificationTypeLabel(type: NotificationItem['type']): string {
   switch (type) {
@@ -1469,7 +1470,22 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
                       { label: 'Full Name', value: student.fullName },
                       { label: 'Father Name', value: student.fatherName },
                       { label: 'Student ID', value: student.studentId, mono: true },
-                      { label: 'Phone Number', value: student.phone, mono: true },
+                      { label: 'WhatsApp / Phone Number', value: student.whatsappNumber || student.phone, mono: true },
+                      ...(student.dateOfBirth
+                        ? [{ label: 'Date of Birth', value: formatDobDisplay(student.dateOfBirth), mono: true }]
+                        : []),
+                      ...(() => {
+                        const age = resolveDisplayAge(student.dateOfBirth, student.age);
+                        return age !== null
+                          ? [{ label: 'Age', value: `${age} years`, mono: true }]
+                          : [];
+                      })(),
+                      ...(student.registrationType
+                        ? [{
+                            label: 'Registration Type',
+                            value: student.registrationType === 'demo' ? 'Demo Class' : 'Course Admission',
+                          }]
+                        : []),
                       { label: 'Course Name', value: student.courseName },
                       { label: 'Batch', value: student.batchName },
                       { label: 'Admission Date', value: student.admissionDate, mono: true },

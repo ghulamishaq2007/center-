@@ -449,7 +449,10 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
                       <button
                         type="button"
                         disabled={!isOpen}
-                        onClick={() => isOpen && setEnrollingCourse(course)}
+                        onClick={() => {
+                          if (!isOpen) return;
+                          setEnrollingCourse(course);
+                        }}
                         className={`mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors ${
                           isOpen
                             ? 'bg-[#1D4ED8] hover:bg-[#1E40AF] text-white'
