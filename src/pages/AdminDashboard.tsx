@@ -2170,7 +2170,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   students={students}
                   isOwner={isOwner}
                   canRevealCnic={isOwner || canEditStudents}
-                  canResetPassword={isOwner || canEditStudents}
+                  canResetPassword={isOwner}
                   vaultConfigured={vaultConfigured}
                   vaultStudentIds={vaultStudentIds}
                   vaultUnavailableReason={vaultUnavailableReason}
@@ -3151,7 +3151,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   students={students}
                   adminUid={user.uid}
                   actor={auditActor}
-                  canResetPassword={isOwner || canEditStudents}
+                  canResetPassword={false}
                   onViewStudent={(st) => setViewingStudent(st)}
                   onRefresh={loadAll}
                   onToast={showToast}
@@ -3559,20 +3559,6 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               </div>
 
               <div className="flex flex-wrap justify-end gap-2 pt-1">
-                {(isOwner || canEditStudents) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const st = viewingStudent;
-                      setViewingStudent(null);
-                      setResetPasswordStudent(st);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg"
-                  >
-                    <KeyRound className="w-3.5 h-3.5" />
-                    Reset Password
-                  </button>
-                )}
                 {canEditStudents && (
                   <button
                     type="button"
@@ -3599,8 +3585,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         })()}
       </Modal>
 
-      {/* Reset Student Password Modal */}
-      {user && (
+      {/* Manage Student Password Modal (Owner/Super Admin only) */}
+      {user && isOwner && (
         <AdminResetPasswordModal
           open={Boolean(resetPasswordStudent)}
           onClose={() => setResetPasswordStudent(null)}

@@ -22,11 +22,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  EmailAuthProvider,
-  reauthenticateWithCredential,
-  updatePassword,
-} from 'firebase/auth';
-import {
   collection,
   doc,
   getDocs,
@@ -57,7 +52,6 @@ import {
   uploadToFirebaseStorage,
 } from '../lib/firebase';
 import { loadInstituteSettings, submitManualPaymentProof } from '../lib/firestoreService';
-import { clearStudentPasswordVaultEntry } from '../lib/passwordVault';
 import {
   uploadPaymentProofToFirestore,
   uploadSubmissionFileToFirestore,
@@ -131,13 +125,8 @@ const NAV_ITEMS: Array<{ id: StudentSection; label: string; icon: typeof LayoutD
 ];
 
 export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute) => void }) {
-  const { user, student, refreshStudentProfile, signOutUser } = useAuth();
+  const { user, student, signOutUser } = useAuth();
   const [section, setSection] = useState<StudentSection>('dashboard');
-  const [currentTempPwd, setCurrentTempPwd] = useState('');
-  const [newPwd, setNewPwd] = useState('');
-  const [confirmNewPwd, setConfirmNewPwd] = useState('');
-  const [pwdChangeBusy, setPwdChangeBusy] = useState(false);
-  const [pwdChangeError, setPwdChangeError] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
@@ -2487,139 +2476,6 @@ export function StudentDashboard({ onNavigate }: { onNavigate: (route: AppRoute)
         contactPhone={settings?.contactPhone}
         contactEmail={settings?.contactEmail}
       />
-
-      {/* MANDATORY PASSWORD CHANGE AFTER ADMIN RESET */}
-      <Modal
-        open={Boolean(student?.mustChangePassword)}
-        onClose={() => {
-          // Non-dismissible until temporary password is changed or student signs out
-        }}
-        title="Change Temporary Password"
-        subtitle="Your password was reset by an administrator. Set a new private password to continue."
-        size="sm"
-      >
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (!user || !student || pwdChangeBusy) return;
-            setPwdChangeError('');
-            if (newPwd.length < 8) {
-              setPwdChangeError('New password must be at least 8 characters long.');
-              return;
-            }
-            if (newPwd !== confirmNewPwd) {
-              setPwdChangeError('New password and confirmation do not match.');
-              return;
-            }
-            if (newPwd === currentTempPwd) {
-              setPwdChangeError('Please choose a new password different from the temporary password.');
-              return;
-            }
-            setPwdChangeBusy(true);
-            try {
-              if (!user.email) {
-                throw new Error('This account does not support email/password updates.');
-              }
-              const cred = EmailAuthProvider.credential(user.email, currentTempPwd);
-              await reauthenticateWithCredential(user, cred);
-              await updatePassword(user, newPwd);
-              await clearStudentPasswordVaultEntry({ user, studentId: student.studentId });
-              await updateDoc(doc(db, 'students', student.id), {
-                mustChangePassword: false,
-                updatedAt: serverTimestamp(),
-              });
-              setCurrentTempPwd('');
-              setNewPwd('');
-              setConfirmNewPwd('');
-              await refreshStudentProfile();
-              setToast('Your password has been updated securely.');
-              window.setTimeout(() => setToast(''), 4000);
-            } catch (err) {
-              const code = (err as { code?: string })?.code || '';
-              if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-                setPwdChangeError('Current temporary password is incorrect.');
-              } else if (code === 'auth/weak-password') {
-                setPwdChangeError('Please choose a stronger password (at least 8 characters).');
-              } else {
-                setPwdChangeError(
-                  err instanceof Error ? err.message : 'Unable to update password right now.'
-                );
-              }
-            } finally {
-              setPwdChangeBusy(false);
-            }
-          }}
-          className="space-y-4"
-        >
-          <div>
-            <label className="block text-sm font-medium text-[#0B192C] mb-1">
-              Temporary Password
-            </label>
-            <input
-              type="password"
-              required
-              autoComplete="current-password"
-              value={currentTempPwd}
-              onChange={(e) => setCurrentTempPwd(e.target.value)}
-              placeholder="Enter temporary password"
-              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-[#0B192C] mb-1">
-              New Password (min 8 characters)
-            </label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-              value={newPwd}
-              onChange={(e) => setNewPwd(e.target.value)}
-              placeholder="Create a new private password"
-              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-[#0B192C] mb-1">
-              Confirm New Password
-            </label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-              value={confirmNewPwd}
-              onChange={(e) => setConfirmNewPwd(e.target.value)}
-              placeholder="Re-enter your new password"
-              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-            />
-          </div>
-          {pwdChangeError && (
-            <div className="p-3 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg">
-              {pwdChangeError}
-            </div>
-          )}
-          <div className="flex items-center justify-between gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                void signOutUser().then(() => onNavigate('student-login'));
-              }}
-              className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:text-[#0B192C] border border-slate-200 rounded-lg"
-            >
-              Sign Out
-            </button>
-            <button
-              type="submit"
-              disabled={pwdChangeBusy}
-              className="px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
-            >
-              {pwdChangeBusy ? 'Updating...' : 'Update Password'}
-            </button>
-          </div>
-        </form>
-      </Modal>
     </div>
   );
 }

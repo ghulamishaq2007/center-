@@ -1,5 +1,4 @@
 import {
-  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -38,23 +37,21 @@ export function AdminResetPasswordModal({
   onCompleted: () => Promise<void>;
   onToast: (msg: string) => void;
 }) {
-  const [mode, setMode] = useState<'generate' | 'custom'>('custom');
-  const [customPassword, setCustomPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPasswords, setShowPasswords] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [tempPassword, setTempPassword] = useState('');
+  const [savedPassword, setSavedPassword] = useState('');
   const [copied, setCopied] = useState(false);
 
   const handleClose = () => {
     setError('');
-    setTempPassword('');
-    setCustomPassword('');
+    setSavedPassword('');
+    setNewPassword('');
     setConfirmPassword('');
     setShowPasswords(false);
     setCopied(false);
-    setMode('custom');
     onClose();
   };
 
@@ -62,22 +59,31 @@ export function AdminResetPasswordModal({
     e.preventDefault();
     if (!student || busy) return;
     setError('');
-    setTempPassword('');
+    setSavedPassword('');
 
-    if (mode === 'custom') {
-      if (customPassword.trim().length < 8) {
-        setError('Temporary password must be at least 8 characters long.');
-        return;
-      }
-      if (customPassword.trim() !== confirmPassword.trim()) {
-        setError('New password and confirm password do not match.');
-        return;
-      }
+    const trimmedPwd = newPassword.trim();
+    const trimmedConfirm = confirmPassword.trim();
+
+    if (trimmedPwd.length < 8) {
+      setError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (trimmedPwd.length > 128) {
+      setError('New password must be 128 characters or fewer.');
+      return;
+    }
+    if (!/[A-Za-z]/.test(trimmedPwd) || !/\d/.test(trimmedPwd)) {
+      setError('For better security, include both letters and numbers in the new password.');
+      return;
+    }
+    if (trimmedPwd !== trimmedConfirm) {
+      setError('New Password and Confirm New Password do not match.');
+      return;
     }
 
     const user = auth.currentUser;
     if (!user) {
-      setError('Please sign in again before performing a password reset.');
+      setError('Please sign in again as the Owner/Super Admin before updating a student password.');
       return;
     }
 
@@ -100,18 +106,23 @@ export function AdminResetPasswordModal({
           studentId: student.studentId,
           authUid: student.authUid,
           cnicDigits: student.cnicDigits,
-          mode,
-          customPassword: mode === 'custom' ? customPassword.trim() : undefined,
+          mode: 'custom',
+          customPassword: trimmedPwd,
+          permanent: true,
           requestId: resetRequest?.id,
         }),
       });
 
       const rawText = await response.text();
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      let payload: { temporaryPassword?: string; error?: string } | null = null;
+      let payload: { temporaryPassword?: string; updated?: boolean; error?: string } | null = null;
       if (rawText.trim() && contentType.includes('application/json')) {
         try {
-          payload = JSON.parse(rawText) as { temporaryPassword?: string; error?: string };
+          payload = JSON.parse(rawText) as {
+            temporaryPassword?: string;
+            updated?: boolean;
+            error?: string;
+          };
         } catch {
           payload = null;
         }
@@ -120,21 +131,21 @@ export function AdminResetPasswordModal({
       if (!response.ok) {
         if (response.status === 404 || response.status === 501 || contentType.includes('text/html')) {
           setError(
-            'Trusted server-side password reset is not enabled yet because Firebase Admin SDK setup is pending project ownership confirmation. No password was changed and no plaintext password was saved.'
+            'Trusted server-side password update is not enabled yet because Firebase Admin SDK setup is pending project ownership confirmation. No password was changed and no password was saved to Firestore.'
           );
           return;
         }
-        setError(payload?.error || `Password reset failed (HTTP ${response.status}).`);
+        setError(payload?.error || `Password update failed (HTTP ${response.status}).`);
         return;
       }
 
-      if (!payload?.temporaryPassword) {
-        setError('Server did not confirm the password reset. No changes were applied.');
+      if (!payload?.updated && !payload?.temporaryPassword) {
+        setError('Server did not confirm the Firebase Authentication password update. No changes were applied.');
         return;
       }
 
-      setTempPassword(payload.temporaryPassword);
-      setCustomPassword('');
+      setSavedPassword(trimmedPwd);
+      setNewPassword('');
       setConfirmPassword('');
 
       if (resetRequest) {
@@ -144,27 +155,28 @@ export function AdminResetPasswordModal({
           studentName: student.fullName,
           resetActionAt: serverTimestamp(),
           resetActionBy: adminUid,
-          resetActionByName: actor?.name || actor?.email || 'Admin',
+          resetActionByName: actor?.name || actor?.email || 'Owner Admin',
           resolvedAt: serverTimestamp(),
           resolvedBy: adminUid,
-          resolvedByName: actor?.name || actor?.email || 'Admin',
+          resolvedByName: actor?.name || actor?.email || 'Owner Admin',
         });
       }
 
+      // Activity log records student name, ID, admin identity, and timestamp — NEVER the password
       await logStaffActivity(actor, {
-        action: 'student_password_reset',
+        action: 'student_password_changed',
         targetType: 'students',
         targetId: student.studentId,
-        details: `Reset Firebase Auth password for ${student.fullName} (${student.studentId}); student must change password on next login.`,
+        details: `Updated Firebase Auth password for ${student.fullName} (${student.studentId}) by ${actor?.name || actor?.email || 'Owner Admin'}.`,
       });
 
-      onToast(`Temporary password issued for ${student.fullName}.`);
+      onToast(`Password updated successfully for ${student.fullName}.`);
       await onCompleted();
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to reach the trusted password reset backend.'
+          : 'Unable to reach the trusted password management backend.'
       );
     } finally {
       setBusy(false);
@@ -175,7 +187,7 @@ export function AdminResetPasswordModal({
     <Modal
       open={open}
       onClose={handleClose}
-      title="Reset Student Password"
+      title="Manage Student Password"
       subtitle={student ? `${student.fullName} (${student.studentId})` : ''}
       size="md"
     >
@@ -198,14 +210,10 @@ export function AdminResetPasswordModal({
               )}
               <div className="min-w-0 space-y-0.5">
                 <p className="text-sm font-bold text-[#0B192C] truncate">{student.fullName}</p>
-                <p className="font-mono text-slate-500">{student.studentId}</p>
+                <p className="font-mono text-slate-600">Student ID: {student.studentId}</p>
                 <p>
                   <strong className="text-[#0B192C]">CNIC / B-Form:</strong>{' '}
                   <span className="font-mono">{maskCnic(student.cnic)}</span>
-                </p>
-                <p>
-                  <strong className="text-[#0B192C]">Registration Date:</strong>{' '}
-                  <span className="font-mono">{student.admissionDate || '—'}</span>
                 </p>
                 <p>
                   <strong className="text-[#0B192C]">Registered Mobile:</strong>{' '}
@@ -214,96 +222,63 @@ export function AdminResetPasswordModal({
               </div>
             </div>
             <p className="text-slate-500 pt-1 border-t border-slate-200">
-              Passwords are updated directly in Firebase Authentication through a trusted server endpoint. Original and temporary passwords are never stored in Firestore.
+              Owner/Super Admin sets the student&rsquo;s login password directly in Firebase Authentication. Passwords are never saved in Firestore, Reports, or activity logs.
             </p>
           </div>
 
-          {!tempPassword ? (
+          {!savedPassword ? (
             <form onSubmit={handleSubmit} className="space-y-4">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('custom');
-                    setError('');
-                  }}
-                  className={`px-3 py-2.5 text-xs font-semibold rounded-lg border text-left transition-colors ${
-                    mode === 'custom'
-                      ? 'bg-blue-50 border-[#1D4ED8] text-[#1D4ED8]'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  Set Temporary Password
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('generate');
-                    setError('');
-                  }}
-                  className={`px-3 py-2.5 text-xs font-semibold rounded-lg border text-left transition-colors ${
-                    mode === 'generate'
-                      ? 'bg-blue-50 border-[#1D4ED8] text-[#1D4ED8]'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  Auto-Generate Password
-                </button>
-              </div>
-
-              {mode === 'custom' && (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
-                      New Temporary Password (min 8 characters)
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={showPasswords ? 'text' : 'password'}
-                        required
-                        minLength={8}
-                        value={customPassword}
-                        onChange={(e) => setCustomPassword(e.target.value)}
-                        placeholder="Enter temporary password"
-                        autoComplete="new-password"
-                        className="w-full pl-3.5 pr-10 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPasswords((prev) => !prev)}
-                        aria-label={showPasswords ? 'Hide password' : 'Show password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
-                      >
-                        {showPasswords ? (
-                          <EyeOff className="w-4 h-4" />
-                        ) : (
-                          <Eye className="w-4 h-4" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
-                      Confirm Password
-                    </label>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
+                    New Password (min 8 characters, letters &amp; numbers)
+                  </label>
+                  <div className="relative">
                     <input
                       type={showPasswords ? 'text' : 'password'}
                       required
                       minLength={8}
-                      value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
-                      placeholder="Re-enter temporary password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Enter new password for student"
                       autoComplete="new-password"
-                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                      className="w-full pl-3.5 pr-10 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasswords((prev) => !prev)}
+                      aria-label={showPasswords ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+                    >
+                      {showPasswords ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
                   </div>
                 </div>
-              )}
+                <div>
+                  <label className="block text-xs font-medium text-[#0B192C] mb-1.5">
+                    Confirm New Password
+                  </label>
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter new password"
+                    autoComplete="new-password"
+                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/30 focus:border-[#1D4ED8]"
+                  />
+                </div>
+              </div>
 
-              <div className="flex items-start gap-2.5 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+              <div className="flex items-start gap-2.5 p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-900">
+                <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8]" />
                 <span>
-                  After saving, existing student sessions will be invalidated and the student will be required to change this temporary password immediately after their next login.
+                  This password becomes the student&rsquo;s active login password until changed again by the Owner/Super Admin. Students cannot change their own passwords.
                 </span>
               </div>
 
@@ -327,7 +302,7 @@ export function AdminResetPasswordModal({
                   className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
                 >
                   <KeyRound className="w-4 h-4" />
-                  {busy ? 'Saving...' : 'Save'}
+                  {busy ? 'Saving...' : 'Save New Password'}
                 </button>
               </div>
             </form>
@@ -336,19 +311,19 @@ export function AdminResetPasswordModal({
               <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
                 <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
                   <CheckCircle2 className="w-4 h-4" />
-                  Password Reset Successful
+                  Password Updated Successfully
                 </div>
                 <p className="text-xs text-emerald-800">
-                  Share this one-time temporary password securely with the student. It will not be shown again once you close this dialog.
+                  The student&rsquo;s Firebase Authentication password has been updated. Copy this password now to share it with the student — it is not stored in Firestore or activity logs and will disappear when you close this popup.
                 </p>
                 <div className="flex items-center justify-between gap-2 bg-white border border-emerald-200 rounded-lg px-3 py-2">
                   <span className="font-mono text-sm font-bold text-[#0B192C] select-all">
-                    {tempPassword}
+                    {savedPassword}
                   </span>
                   <button
                     type="button"
                     onClick={() => {
-                      void navigator.clipboard?.writeText(tempPassword);
+                      void navigator.clipboard?.writeText(savedPassword);
                       setCopied(true);
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded whitespace-nowrap shrink-0"
