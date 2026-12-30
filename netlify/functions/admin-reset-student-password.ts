@@ -1,4 +1,4 @@
-import type { Context } from '@netlify/functions';
+import type { Config, Context } from '@netlify/functions';
 import crypto from 'node:crypto';
 import type { App } from 'firebase-admin/app';
 
@@ -26,6 +26,49 @@ async function loadAdminSdk(): Promise<AdminSdkModules> {
   return cachedModules;
 }
 
+function getServerEnv(name: string): string | undefined {
+  if (typeof process !== 'undefined' && process.env) {
+    const value = process.env[name];
+    if (typeof value === 'string' && value.length > 0) {
+      return value;
+    }
+  }
+  try {
+    const netlifyEnv = (
+      globalThis as {
+        Netlify?: {
+          env?: {
+            get?: (key: string) => string | undefined;
+          };
+        };
+      }
+    ).Netlify?.env;
+    if (netlifyEnv && typeof netlifyEnv.get === 'function') {
+      const value = netlifyEnv.get(name);
+      if (typeof value === 'string' && value.length > 0) {
+        return value;
+      }
+    }
+  } catch {
+    // Ignore if Netlify.env is unavailable
+  }
+  return undefined;
+}
+
+function getEnvRuntimeAvailability(): { hasNetlifyEnv: boolean; hasProcessEnv: boolean } {
+  let hasNetlifyEnv = false;
+  try {
+    const netlifyEnv = (
+      globalThis as { Netlify?: { env?: { get?: unknown } } }
+    ).Netlify?.env;
+    hasNetlifyEnv = Boolean(netlifyEnv && typeof netlifyEnv.get === 'function');
+  } catch {
+    hasNetlifyEnv = false;
+  }
+  const hasProcessEnv = typeof process !== 'undefined' && Boolean(process.env);
+  return { hasNetlifyEnv, hasProcessEnv };
+}
+
 function cleanEnvValue(value: string | undefined): string {
   const trimmed = (value || '').trim();
   if (
@@ -47,9 +90,9 @@ function normalizePrivateKey(raw: string | undefined): string {
 
 function getMissingEnvVars(): string[] {
   const missing: string[] = [];
-  if (!cleanEnvValue(process.env.FIREBASE_PROJECT_ID)) missing.push('FIREBASE_PROJECT_ID');
-  if (!cleanEnvValue(process.env.FIREBASE_CLIENT_EMAIL)) missing.push('FIREBASE_CLIENT_EMAIL');
-  if (!normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY)) missing.push('FIREBASE_PRIVATE_KEY');
+  if (!cleanEnvValue(getServerEnv('FIREBASE_PROJECT_ID'))) missing.push('FIREBASE_PROJECT_ID');
+  if (!cleanEnvValue(getServerEnv('FIREBASE_CLIENT_EMAIL'))) missing.push('FIREBASE_CLIENT_EMAIL');
+  if (!normalizePrivateKey(getServerEnv('FIREBASE_PRIVATE_KEY'))) missing.push('FIREBASE_PRIVATE_KEY');
   return missing;
 }
 
@@ -57,9 +100,9 @@ async function getAdminApp(sdk: AdminSdkModules): Promise<App> {
   const existing = sdk.app.getApps().find((a) => a.name === ADMIN_APP_NAME);
   if (existing) return existing;
 
-  const projectId = cleanEnvValue(process.env.FIREBASE_PROJECT_ID);
-  const clientEmail = cleanEnvValue(process.env.FIREBASE_CLIENT_EMAIL);
-  const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
+  const projectId = cleanEnvValue(getServerEnv('FIREBASE_PROJECT_ID'));
+  const clientEmail = cleanEnvValue(getServerEnv('FIREBASE_CLIENT_EMAIL'));
+  const privateKey = normalizePrivateKey(getServerEnv('FIREBASE_PRIVATE_KEY'));
 
   if (!projectId || !clientEmail || !privateKey) {
     throw new Error(`MISSING_ENV:${getMissingEnvVars().join(',')}`);
@@ -79,25 +122,47 @@ async function getAdminApp(sdk: AdminSdkModules): Promise<App> {
 }
 
 function getOwnerEmail(): string {
-  return (cleanEnvValue(process.env.OWNER_ADMIN_EMAIL) || DEFAULT_OWNER_EMAIL).toLowerCase();
+  return (cleanEnvValue(getServerEnv('OWNER_ADMIN_EMAIL')) || DEFAULT_OWNER_EMAIL).toLowerCase();
 }
 
 function getDatabaseId(): string {
-  return cleanEnvValue(process.env.FIREBASE_DATABASE_ID) || DEFAULT_DATABASE_ID;
+  return cleanEnvValue(getServerEnv('FIREBASE_DATABASE_ID')) || DEFAULT_DATABASE_ID;
 }
 
-function corsHeaders(req: Request): Record<string, string> {
-  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((o) => o.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
-  const origin = (req.headers.get('origin') || '').replace(/\/+$/, '');
+function normalizeOrigin(value: string | undefined): string {
+  const raw = (value || '').trim();
+  if (!raw) return '';
+  try {
+    return new URL(raw).origin.replace(/\/+$/, '');
+  } catch {
+    return raw.replace(/\/+$/, '');
+  }
+}
+
+function corsHeaders(req: Request, includeJsonContentType = true): Record<string, string> {
+  const allowedOrigins = new Set<string>(
+    (getServerEnv('ALLOWED_ORIGINS') || '')
+      .split(',')
+      .map((o) => normalizeOrigin(o))
+      .filter(Boolean)
+  );
+  // Also allow Netlify's own runtime site/deploy origins (never wildcard *)
+  for (const key of ['URL', 'DEPLOY_PRIME_URL', 'DEPLOY_URL']) {
+    const netlifyOrigin = normalizeOrigin(getServerEnv(key));
+    if (netlifyOrigin) allowedOrigins.add(netlifyOrigin);
+  }
+
+  const origin = normalizeOrigin(req.headers.get('origin') || '');
+  const requestOrigin = normalizeOrigin(req.url);
+
   const base: Record<string, string> = {
-    'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
   };
-  if (origin && allowedOrigins.includes(origin)) {
+  if (includeJsonContentType) {
+    base['Content-Type'] = 'application/json; charset=utf-8';
+  }
+  if (origin && (origin === requestOrigin || allowedOrigins.has(origin))) {
     base['Access-Control-Allow-Origin'] = origin;
     base['Vary'] = 'Origin';
     base['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
@@ -123,7 +188,7 @@ function formatAdminError(err: unknown): { status: number; message: string; code
     return {
       status: 503,
       code: 'ADMIN_NOT_CONFIGURED',
-      message: `Firebase Admin SDK is missing server environment variable(s): ${vars}. Configure them in Netlify Site Configuration → Environment Variables and redeploy.`,
+      message: `Firebase Admin SDK is missing server environment variable(s): ${vars}. In Netlify Environment Variables, ensure they have the "Functions" (Runtime) scope and "Production" deploy context enabled, then trigger "Clear cache and deploy site".`,
     };
   }
   if (
@@ -197,7 +262,7 @@ function formatAdminError(err: unknown): { status: number; message: string; code
 
 async function handleRequest(req: Request, _context: Context): Promise<Response> {
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders(req) });
+    return new Response(null, { status: 204, headers: corsHeaders(req, false) });
   }
 
   if (req.method !== 'GET' && req.method !== 'POST') {
@@ -209,17 +274,24 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
   // Check required Netlify environment variables BEFORE loading/initializing Admin SDK
   const missing = getMissingEnvVars();
   if (missing.length > 0) {
+    // Log variable names and runtime API presence only (never values)
+    console.warn('Missing Firebase Admin env vars:', {
+      missing,
+      netlifyContext: getServerEnv('CONTEXT') || 'unknown',
+      ...getEnvRuntimeAvailability(),
+    });
     if (req.method === 'GET') {
       return jsonResponse(req, 200, {
         configured: false,
         mode: 'unconfigured',
         missingEnv: missing,
-        message: `Missing Netlify server environment variable(s): ${missing.join(', ')}.`,
+        message: `Missing Netlify server environment variable(s): ${missing.join(', ')}. Ensure "Functions" scope and "Production" context are enabled, then redeploy.`,
       });
     }
     return jsonResponse(req, 503, {
       code: 'ADMIN_NOT_CONFIGURED',
-      error: `Firebase Admin SDK is missing server environment variable(s): ${missing.join(', ')}. Configure them in Netlify Environment Variables and redeploy.`,
+      missingEnv: missing,
+      error: `Firebase Admin SDK is missing server environment variable(s): ${missing.join(', ')}. In Netlify Environment Variables, ensure they have the "Functions" (Runtime) scope and "Production" deploy context enabled, then trigger "Clear cache and deploy site".`,
     });
   }
 
@@ -449,6 +521,10 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
     return jsonResponse(req, formatted.status, { code: formatted.code, error: formatted.message });
   }
 }
+
+export const config: Config = {
+  path: '/api/admin/students/reset-password',
+};
 
 export default async (req: Request, context: Context): Promise<Response> => {
   try {

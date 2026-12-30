@@ -1,6 +1,13 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+  type FirestoreSettings,
+} from 'firebase/firestore';
 import { getDownloadURL, getStorage, ref, uploadBytesResumable } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -13,7 +20,19 @@ export const secondaryApp: FirebaseApp =
   getApps().find((a) => a.name === 'student-provisioning') ||
   initializeApp(firebaseConfig, 'student-provisioning');
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function createFirestoreDb(targetApp: FirebaseApp, databaseId: string): Firestore {
+  const settings: FirestoreSettings & { useFetchStreams?: boolean } = {
+    experimentalAutoDetectLongPolling: true,
+    useFetchStreams: false,
+  };
+  try {
+    return initializeFirestore(targetApp, settings, databaseId);
+  } catch {
+    return getFirestore(targetApp, databaseId);
+  }
+}
+
+export const db = createFirestoreDb(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const secondaryAuth = getAuth(secondaryApp);

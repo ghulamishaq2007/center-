@@ -400,6 +400,13 @@ export async function updateAdmissionStatus(params: {
   status: AdmissionStatus;
   adminNote?: string;
   convertedStudentId?: string;
+  courseId?: string;
+  courseName?: string;
+  courseFee?: number;
+  batchId?: string;
+  batchName?: string;
+  classDays?: string;
+  classTiming?: string;
 }): Promise<void> {
   try {
     const patch: Record<string, unknown> = {
@@ -411,6 +418,27 @@ export async function updateAdmissionStatus(params: {
     }
     if (params.convertedStudentId !== undefined) {
       patch.convertedStudentId = params.convertedStudentId.trim().slice(0, 32);
+    }
+    if (params.courseId !== undefined && params.courseId.trim()) {
+      patch.courseId = params.courseId.trim().slice(0, 128);
+    }
+    if (params.courseName !== undefined && params.courseName.trim()) {
+      patch.courseName = params.courseName.trim().slice(0, 120);
+    }
+    if (params.courseFee !== undefined && Number.isFinite(params.courseFee)) {
+      patch.courseFee = Math.max(0, Math.round(params.courseFee));
+    }
+    if (params.batchId !== undefined) {
+      patch.batchId = params.batchId.trim().slice(0, 128);
+    }
+    if (params.batchName !== undefined) {
+      patch.batchName = params.batchName.trim().slice(0, 120);
+    }
+    if (params.classDays !== undefined) {
+      patch.classDays = params.classDays.trim().slice(0, 80);
+    }
+    if (params.classTiming !== undefined) {
+      patch.classTiming = params.classTiming.trim().slice(0, 100);
     }
     await updateDoc(doc(db, 'admissions', params.admissionId), patch);
   } catch (err) {
@@ -427,9 +455,16 @@ export async function updateAdmissionDetails(params: {
   address?: string;
   status: AdmissionStatus;
   adminNote?: string;
+  courseId?: string;
+  courseName?: string;
+  courseFee?: number;
+  batchId?: string;
+  batchName?: string;
+  classDays?: string;
+  classTiming?: string;
 }): Promise<void> {
   try {
-    await updateDoc(doc(db, 'admissions', params.admissionId), {
+    const patch: Record<string, unknown> = {
       fullName: params.fullName.trim().slice(0, 120),
       fatherName: params.fatherName.trim().slice(0, 120),
       whatsappNumber: params.whatsappNumber.trim().slice(0, 24),
@@ -438,7 +473,29 @@ export async function updateAdmissionDetails(params: {
       status: params.status,
       adminNote: (params.adminNote || '').trim().slice(0, 500),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (params.courseId !== undefined && params.courseId.trim()) {
+      patch.courseId = params.courseId.trim().slice(0, 128);
+    }
+    if (params.courseName !== undefined && params.courseName.trim()) {
+      patch.courseName = params.courseName.trim().slice(0, 120);
+    }
+    if (params.courseFee !== undefined && Number.isFinite(params.courseFee)) {
+      patch.courseFee = Math.max(0, Math.round(params.courseFee));
+    }
+    if (params.batchId !== undefined) {
+      patch.batchId = params.batchId.trim().slice(0, 128);
+    }
+    if (params.batchName !== undefined) {
+      patch.batchName = params.batchName.trim().slice(0, 120);
+    }
+    if (params.classDays !== undefined) {
+      patch.classDays = params.classDays.trim().slice(0, 80);
+    }
+    if (params.classTiming !== undefined) {
+      patch.classTiming = params.classTiming.trim().slice(0, 100);
+    }
+    await updateDoc(doc(db, 'admissions', params.admissionId), patch);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `admissions/${params.admissionId}`);
   }

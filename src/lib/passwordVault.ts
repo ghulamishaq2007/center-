@@ -6,9 +6,52 @@ import {
 } from 'firebase/auth';
 import { googleProvider } from './firebase';
 
+function isAiStudioPreviewHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    (lower.startsWith('ais-dev-') || lower.startsWith('ais-pre-')) &&
+    lower.endsWith('.run.app')
+  );
+}
+
+function isNetlifyHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower.endsWith('.netlify.app') || lower.endsWith('.netlify.live');
+}
+
 function resolveVaultEndpoint(path: string): string {
+  // Always use same-origin relative paths on Netlify (production, branch deploys, deploy previews)
+  // so a stray VITE_API_BASE_URL can never redirect requests cross-origin.
+  if (typeof window !== 'undefined' && isNetlifyHost(window.location.hostname)) {
+    return path;
+  }
+
   const rawBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  return rawBase ? `${rawBase}${path}` : path;
+  if (!rawBase) return path;
+
+  try {
+    const parsed = new URL(rawBase);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return path;
+    }
+    if (typeof window !== 'undefined') {
+      // Same origin -> prefer relative path
+      if (parsed.origin === window.location.origin) {
+        return path;
+      }
+      // Never send production API requests to a Google AI Studio preview URL
+      if (isAiStudioPreviewHost(parsed.hostname)) {
+        return path;
+      }
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}${path}`;
+  } catch {
+    return path;
+  }
+}
+
+export function resolvePasswordResetEndpoint(): string {
+  return resolveVaultEndpoint('/api/admin/students/reset-password');
 }
 
 async function parseJsonSafe<T>(response: Response): Promise<T | null> {
@@ -80,7 +123,7 @@ export async function fetchPasswordResetBackendStatus(
 ): Promise<PasswordResetBackendStatus> {
   try {
     const token = await user.getIdToken();
-    const res = await fetch(resolveVaultEndpoint('/api/admin/students/reset-password'), {
+    const res = await fetch(resolvePasswordResetEndpoint(), {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,

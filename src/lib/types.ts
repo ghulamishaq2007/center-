@@ -82,6 +82,7 @@ export interface Student {
   courseName: string;
   batchId: string;
   batchName: string;
+  classDays?: string;
   classTiming: string;
   admissionDate: string;
   monthlyFee: number;
@@ -331,6 +332,10 @@ export interface AdmissionApplication {
   courseId: string;
   courseName: string;
   courseFee: number;
+  batchId?: string;
+  batchName?: string;
+  classDays?: string;
+  classTiming?: string;
   education: string;
   address?: string;
   emergencyContact?: string;

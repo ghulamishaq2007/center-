@@ -28,6 +28,7 @@ import { logStaffActivity, type AuditActor } from '../../lib/staffService';
 import type {
   AdmissionApplication,
   AdmissionStatus,
+  Batch,
   Course,
   PhotoVerificationStatus,
 } from '../../lib/types';
@@ -68,6 +69,7 @@ function toWhatsAppDigits(phone: string): string {
 interface AdmissionsSectionProps {
   admissions: AdmissionApplication[];
   courses: Course[];
+  batches: Batch[];
   canManage: boolean;
   canAddStudents: boolean;
   canDelete: boolean;
@@ -81,6 +83,7 @@ interface AdmissionsSectionProps {
 export function AdmissionsSection({
   admissions,
   courses,
+  batches,
   canManage,
   canAddStudents,
   canDelete,
@@ -105,6 +108,10 @@ export function AdmissionsSection({
   const [draftAddress, setDraftAddress] = useState('');
   const [draftStatus, setDraftStatus] = useState<AdmissionStatus>('pending');
   const [draftNote, setDraftNote] = useState('');
+  const [draftCourseId, setDraftCourseId] = useState('');
+  const [draftBatchId, setDraftBatchId] = useState('');
+  const [draftClassDays, setDraftClassDays] = useState('');
+  const [draftClassTiming, setDraftClassTiming] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Delete confirmation modal state
@@ -147,6 +154,51 @@ export function AdmissionsSection({
     });
   }, [admissions, search, courseFilter, statusFilter, photoFilter]);
 
+  const courseBatchesForDraft = useMemo(
+    () => batches.filter((b) => b.courseId === draftCourseId),
+    [batches, draftCourseId]
+  );
+
+  const selectedDraftBatch = useMemo(
+    () => batches.find((b) => b.id === draftBatchId) || null,
+    [batches, draftBatchId]
+  );
+
+  const handleDraftCourseChange = (nextCourseId: string) => {
+    setDraftCourseId(nextCourseId);
+    const matching = batches.filter((b) => b.courseId === nextCourseId);
+    const nextBatch = matching[0] || null;
+    setDraftBatchId(nextBatch?.id || '');
+    setDraftClassDays(nextBatch?.days || '');
+    setDraftClassTiming(nextBatch?.timing || '');
+  };
+
+  const handleDraftBatchChange = (nextBatchId: string) => {
+    setDraftBatchId(nextBatchId);
+    const match = batches.find((b) => b.id === nextBatchId);
+    if (match) {
+      setDraftClassDays(match.days || '');
+      setDraftClassTiming(match.timing || '');
+    } else {
+      setDraftClassDays('');
+      setDraftClassTiming('');
+    }
+  };
+
+  const getDraftAssignmentPayload = (app: AdmissionApplication) => {
+    const course = courses.find((c) => c.id === draftCourseId);
+    const batch = batches.find((b) => b.id === draftBatchId);
+    return {
+      courseId: course?.id || app.courseId,
+      courseName: course?.title || app.courseName,
+      courseFee: course ? course.defaultFee : app.courseFee,
+      batchId: batch?.id || '',
+      batchName: batch?.name || '',
+      classDays: draftClassDays.trim(),
+      classTiming: draftClassTiming.trim(),
+    };
+  };
+
   const openDetails = (app: AdmissionApplication, startEdit = false) => {
     setSelected(app);
     setEditMode(startEdit);
@@ -157,28 +209,56 @@ export function AdmissionsSection({
     setDraftAddress(app.address || '');
     setDraftStatus(app.status);
     setDraftNote(app.adminNote || '');
+
+    const initialCourseId = app.courseId || '';
+    const matchingBatches = batches.filter((b) => b.courseId === initialCourseId);
+    const matchedBatch =
+      (app.batchId && matchingBatches.find((b) => b.id === app.batchId)) ||
+      (app.batchId ? batches.find((b) => b.id === app.batchId) : undefined) ||
+      matchingBatches[0];
+
+    setDraftCourseId(initialCourseId);
+    setDraftBatchId(matchedBatch?.id || '');
+    setDraftClassDays(app.classDays ?? matchedBatch?.days ?? '');
+    setDraftClassTiming(app.classTiming ?? matchedBatch?.timing ?? '');
   };
 
   const handleQuickStatus = async (app: AdmissionApplication, nextStatus: AdmissionStatus, label: string) => {
     if (!canManage) return;
     setSaving(true);
     try {
+      const assignment =
+        selected?.id === app.id && nextStatus === 'approved'
+          ? getDraftAssignmentPayload(app)
+          : null;
       await updateAdmissionStatus({
         admissionId: app.id,
         status: nextStatus,
-        adminNote: app.adminNote,
+        adminNote: selected?.id === app.id ? draftNote : app.adminNote,
+        ...(assignment || {}),
       });
       await logStaffActivity(actor, {
         action: `admission_${nextStatus}`,
         targetType: 'admissions',
         targetId: app.id,
-        details: `${label} admission request for ${app.fullName} (${app.courseName}).`,
+        details: assignment?.batchName
+          ? `${label} admission request for ${app.fullName} (${assignment.courseName} · ${assignment.batchName}).`
+          : `${label} admission request for ${app.fullName} (${app.courseName}).`,
       });
       if (selected?.id === app.id) {
-        setSelected({ ...app, status: nextStatus });
+        setSelected({
+          ...app,
+          status: nextStatus,
+          adminNote: draftNote.trim(),
+          ...(assignment || {}),
+        });
         setDraftStatus(nextStatus);
       }
-      onToast(`Admission for ${app.fullName} marked as ${STATUS_META[nextStatus].label}.`);
+      onToast(
+        assignment?.batchName
+          ? `Admission for ${app.fullName} approved (${assignment.batchName}).`
+          : `Admission for ${app.fullName} marked as ${STATUS_META[nextStatus].label}.`
+      );
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to update admission status.');
@@ -195,6 +275,7 @@ export function AdmissionsSection({
     }
     setSaving(true);
     try {
+      const assignment = getDraftAssignmentPayload(selected);
       await updateAdmissionDetails({
         admissionId: selected.id,
         fullName: draftName,
@@ -204,12 +285,13 @@ export function AdmissionsSection({
         address: draftAddress,
         status: draftStatus,
         adminNote: draftNote,
+        ...assignment,
       });
       await logStaffActivity(actor, {
         action: 'admission_updated',
         targetType: 'admissions',
         targetId: selected.id,
-        details: `Edited admission details for ${draftName.trim()} (${selected.courseName}) — status: ${draftStatus}.`,
+        details: `Edited admission details for ${draftName.trim()} (${assignment.courseName}${assignment.batchName ? ` · ${assignment.batchName}` : ''}) — status: ${draftStatus}.`,
       });
       setSelected({
         ...selected,
@@ -220,6 +302,7 @@ export function AdmissionsSection({
         address: draftAddress.trim(),
         status: draftStatus,
         adminNote: draftNote.trim(),
+        ...assignment,
       });
       setEditMode(false);
       onToast('Admission record updated.');
@@ -384,6 +467,11 @@ export function AdmissionsSection({
                         <p className="text-xs font-mono text-slate-500">
                           {formatPKR(app.courseFee)}/mo
                         </p>
+                        {(app.batchName || app.classDays || app.classTiming) && (
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {[app.batchName, app.classDays, app.classTiming].filter(Boolean).join(' · ')}
+                          </p>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-700">{app.cnic}</td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-700">
@@ -603,6 +691,20 @@ export function AdmissionsSection({
                     {formatPKR(selected.courseFee)}/mo
                   </p>
                 </div>
+                {(selected.batchName || selected.classDays || selected.classTiming) && (
+                  <>
+                    <div>
+                      <p className="text-xs text-slate-500">Assigned Batch</p>
+                      <p className="font-medium text-[#0B192C]">{selected.batchName || '—'}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs text-slate-500">Class Days &amp; Timing</p>
+                      <p className="font-medium text-[#0B192C]">
+                        {[selected.classDays, selected.classTiming].filter(Boolean).join(' · ') || '—'}
+                      </p>
+                    </div>
+                  </>
+                )}
                 <div>
                   <p className="text-xs text-slate-500">Education</p>
                   <p className="text-[#0B192C]">{selected.education}</p>
@@ -641,7 +743,90 @@ export function AdmissionsSection({
             )}
 
             {canManage && (
-              <div className="space-y-3 border-t border-slate-200 pt-4">
+              <div className="space-y-4 border-t border-slate-200 pt-4">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                  <div>
+                    <p className="text-xs font-semibold text-[#0B192C]">
+                      Course &amp; Batch Assignment
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Select the course and batch before approving. Saved class days and timing fill in automatically.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Course
+                      </label>
+                      <select
+                        value={draftCourseId}
+                        onChange={(e) => handleDraftCourseChange(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                      >
+                        <option value="">Select course...</option>
+                        {courses.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Batch
+                      </label>
+                      <select
+                        value={draftBatchId}
+                        onChange={(e) => handleDraftBatchChange(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                      >
+                        <option value="">
+                          {courseBatchesForDraft.length === 0
+                            ? 'No batches for this course'
+                            : 'Select batch...'}
+                        </option>
+                        {courseBatchesForDraft.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Class Days
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={draftClassDays}
+                        onChange={(e) => setDraftClassDays(e.target.value)}
+                        placeholder="e.g. Mon, Tue, Wed, Thu"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Class Timing
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={100}
+                        value={draftClassTiming}
+                        onChange={(e) => setDraftClassTiming(e.target.value)}
+                        placeholder="e.g. 8:00 PM – 9:30 PM PKT"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                      />
+                    </div>
+                  </div>
+                  {selectedDraftBatch && (
+                    <p className="text-[11px] font-medium text-emerald-700">
+                      Saved schedule for {selectedDraftBatch.name}:{' '}
+                      {selectedDraftBatch.days || 'Days not set'} · {selectedDraftBatch.timing}
+                    </p>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -741,7 +926,10 @@ export function AdmissionsSection({
                     <button
                       type="button"
                       onClick={() => {
-                        const target = selected;
+                        const target: AdmissionApplication = {
+                          ...selected,
+                          ...getDraftAssignmentPayload(selected),
+                        };
                         setSelected(null);
                         onConvertToStudent(target);
                       }}

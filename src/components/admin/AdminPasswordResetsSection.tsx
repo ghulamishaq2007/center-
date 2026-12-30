@@ -14,6 +14,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { Modal } from '../Modal';
 import { SubmissionFileThumb } from '../SubmissionFileLink';
 import { auth, db } from '../../lib/firebase';
+import { resolvePasswordResetEndpoint } from '../../lib/passwordVault';
 import { logStaffActivity, type AuditActor } from '../../lib/staffService';
 import type { PasswordResetRequest, Student } from '../../lib/types';
 import { cleanCnicDigits, formatTimestamp, isValidStudentPhotoUrl, maskCnic } from '../../lib/utils';
@@ -88,12 +89,9 @@ export function AdminResetPasswordModal({
     }
 
     setBusy(true);
+    const endpoint = resolvePasswordResetEndpoint();
     try {
       const token = await user.getIdToken();
-      const rawBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-      const endpoint = rawBase
-        ? `${rawBase}/api/admin/students/reset-password`
-        : '/api/admin/students/reset-password';
 
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -178,11 +176,14 @@ export function AdminResetPasswordModal({
       onToast(`Password updated successfully for ${student.fullName}.`);
       await onCompleted();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to reach the trusted password management backend.'
-      );
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.toLowerCase().includes('failed to fetch') || err instanceof TypeError) {
+        setError(
+          `Network or CORS error calling ${endpoint} (Failed to fetch). On Netlify, leave VITE_API_BASE_URL empty so requests use the same-origin Netlify Function (/api/admin/students/reset-password), verify the latest deploy includes netlify/functions/admin-reset-student-password.ts, and redeploy.`
+        );
+      } else {
+        setError(msg || 'Unable to reach the trusted password management backend.');
+      }
     } finally {
       setBusy(false);
     }

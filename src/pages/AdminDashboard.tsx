@@ -220,6 +220,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   // Student search, filter & lifecycle modals
   const [studentSearch, setStudentSearch] = useState('');
   const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [studentCourseFilter, setStudentCourseFilter] = useState('ALL');
+  const [studentBatchFilter, setStudentBatchFilter] = useState('ALL');
+  const [studentDaysFilter, setStudentDaysFilter] = useState('ALL');
+  const [studentTimingFilter, setStudentTimingFilter] = useState('ALL');
   const [viewingStudent, setViewingStudent] = useState<Student | null>(null);
   const [fullPhotoStudent, setFullPhotoStudent] = useState<Student | null>(null);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
@@ -239,6 +243,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     loginEmail: '',
     courseId: '',
     batchId: '',
+    classDays: '',
+    classTiming: '',
     admissionDate: currentDateKey(),
     monthlyFee: '2000',
     discount: '0',
@@ -576,10 +582,67 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       .slice(-6);
   }, [fees]);
 
+  const batchById = useMemo(() => {
+    const map = new Map<string, Batch>();
+    batches.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [batches]);
+
+  const studentFilterBatches = useMemo(() => {
+    if (studentCourseFilter === 'ALL') return batches;
+    return batches.filter((b) => b.courseId === studentCourseFilter);
+  }, [batches, studentCourseFilter]);
+
+  const studentClassDaysOptions = useMemo(() => {
+    const values = new Set<string>();
+    const scopedBatches =
+      studentBatchFilter !== 'ALL'
+        ? batches.filter((b) => b.id === studentBatchFilter)
+        : studentFilterBatches;
+    scopedBatches.forEach((b) => {
+      if (b.days?.trim()) values.add(b.days.trim());
+    });
+    students.forEach((s) => {
+      if (studentCourseFilter !== 'ALL' && s.courseId !== studentCourseFilter) return;
+      if (studentBatchFilter !== 'ALL' && s.batchId !== studentBatchFilter) return;
+      const resolved = (s.classDays || batchById.get(s.batchId)?.days || '').trim();
+      if (resolved) values.add(resolved);
+    });
+    return Array.from(values).sort((a, b) => a.localeCompare(b));
+  }, [batches, students, batchById, studentCourseFilter, studentBatchFilter, studentFilterBatches]);
+
+  const studentClassTimingOptions = useMemo(() => {
+    const values = new Set<string>();
+    const scopedBatches =
+      studentBatchFilter !== 'ALL'
+        ? batches.filter((b) => b.id === studentBatchFilter)
+        : studentFilterBatches;
+    scopedBatches.forEach((b) => {
+      if (b.timing?.trim()) values.add(b.timing.trim());
+    });
+    students.forEach((s) => {
+      if (studentCourseFilter !== 'ALL' && s.courseId !== studentCourseFilter) return;
+      if (studentBatchFilter !== 'ALL' && s.batchId !== studentBatchFilter) return;
+      const resolved = (s.classTiming || batchById.get(s.batchId)?.timing || '').trim();
+      if (resolved) values.add(resolved);
+    });
+    return Array.from(values).sort((a, b) => a.localeCompare(b));
+  }, [batches, students, batchById, studentCourseFilter, studentBatchFilter, studentFilterBatches]);
+
   const filteredStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
     return students.filter((s) => {
       if (studentStatusFilter !== 'all' && s.status !== studentStatusFilter) return false;
+      if (studentCourseFilter !== 'ALL' && s.courseId !== studentCourseFilter) return false;
+      if (studentBatchFilter !== 'ALL' && s.batchId !== studentBatchFilter) return false;
+      if (studentDaysFilter !== 'ALL') {
+        const resolvedDays = (s.classDays || batchById.get(s.batchId)?.days || '').trim();
+        if (resolvedDays !== studentDaysFilter) return false;
+      }
+      if (studentTimingFilter !== 'ALL') {
+        const resolvedTiming = (s.classTiming || batchById.get(s.batchId)?.timing || '').trim();
+        if (resolvedTiming !== studentTimingFilter) return false;
+      }
       if (!q) return true;
       return (
         s.fullName.toLowerCase().includes(q) ||
@@ -588,7 +651,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         s.courseName.toLowerCase().includes(q)
       );
     });
-  }, [students, studentSearch, studentStatusFilter]);
+  }, [
+    students,
+    batchById,
+    studentSearch,
+    studentStatusFilter,
+    studentCourseFilter,
+    studentBatchFilter,
+    studentDaysFilter,
+    studentTimingFilter,
+  ]);
 
   const filteredCourses = useMemo(() => {
     if (courseStatusFilter === 'all') return courses;
@@ -721,7 +793,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         courseName: selectedCourse?.title || 'General Program',
         batchId: selectedBatch?.id || 'batch-1',
         batchName: selectedBatch?.name || 'Default Batch',
-        classTiming: selectedBatch?.timing || selectedCourse?.schedule || 'Live Online',
+        classDays: (newSt.classDays || selectedBatch?.days || '').trim().slice(0, 80),
+        classTiming: (
+          newSt.classTiming ||
+          selectedBatch?.timing ||
+          selectedCourse?.schedule ||
+          'Live Online'
+        )
+          .trim()
+          .slice(0, 100),
         admissionDate: newSt.admissionDate,
         monthlyFee,
         discount,
@@ -796,6 +876,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         loginEmail: '',
         courseId: courses[0]?.id || '',
         batchId: '',
+        classDays: '',
+        classTiming: '',
         admissionDate: currentDateKey(),
         monthlyFee: String(settings.defaultMonthlyFee || 2000),
         discount: '0',
@@ -832,6 +914,13 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         loginEmail: (editingStudent.loginEmail || '').trim().toLowerCase().slice(0, 160),
         courseName: editingStudent.courseName.trim().slice(0, 120),
         batchName: editingStudent.batchName.trim().slice(0, 120),
+        classDays: (
+          editingStudent.classDays ??
+          batchById.get(editingStudent.batchId)?.days ??
+          ''
+        )
+          .trim()
+          .slice(0, 80),
         classTiming: editingStudent.classTiming.trim().slice(0, 100),
         monthlyFee,
         discount,
@@ -1165,6 +1254,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   const handleConvertAdmissionToStudent = (app: AdmissionApplication) => {
     setConvertingAdmissionId(app.id);
     setConvertingAdmissionPhotoUrl(app.photoUrl || '');
+    const matchingBatches = batches.filter((b) => b.courseId === app.courseId);
+    const chosenBatch =
+      (app.batchId && matchingBatches.find((b) => b.id === app.batchId)) ||
+      (app.batchId ? batches.find((b) => b.id === app.batchId) : undefined) ||
+      matchingBatches[0];
     setNewSt({
       fullName: app.fullName,
       fatherName: app.fatherName,
@@ -1174,7 +1268,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       registrationType: app.registrationType || 'course',
       loginEmail: '',
       courseId: app.courseId,
-      batchId: batches.find((b) => b.courseId === app.courseId)?.id || '',
+      batchId: chosenBatch?.id || '',
+      classDays: app.classDays ?? chosenBatch?.days ?? '',
+      classTiming: app.classTiming ?? chosenBatch?.timing ?? '',
       admissionDate: currentDateKey(),
       monthlyFee: String(app.courseFee),
       discount: '0',
@@ -1322,6 +1418,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           wb.update(doc(db, 'students', s.id), {
             batchId: targetBatch.id,
             batchName: targetBatch.name,
+            classDays: (targetBatch.days || '').trim().slice(0, 80),
             classTiming: targetBatch.timing,
             updatedAt: serverTimestamp(),
           });
@@ -1976,18 +2073,94 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               {/* 2. STUDENT MANAGEMENT */}
               {section === 'students' && canSeeStudents && (
                 <div className="space-y-4 animate-fade-up">
-                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-3 flex-1">
-                      <div className="relative max-w-sm w-full">
-                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          value={studentSearch}
-                          onChange={(e) => setStudentSearch(e.target.value)}
-                          placeholder="Search name, Student ID, CNIC, course..."
-                          className="w-full pl-9 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
+                  <div className="space-y-3">
+                    <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3 flex-1">
+                        <div className="relative max-w-sm w-full">
+                          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={studentSearch}
+                            onChange={(e) => setStudentSearch(e.target.value)}
+                            placeholder="Search name, Student ID, CNIC, course..."
+                            className="w-full pl-9 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                        <select
+                          aria-label="Filter by course"
+                          value={studentCourseFilter}
+                          onChange={(e) => {
+                            const nextCourse = e.target.value;
+                            setStudentCourseFilter(nextCourse);
+                            setStudentBatchFilter('ALL');
+                            setStudentDaysFilter('ALL');
+                            setStudentTimingFilter('ALL');
+                          }}
+                          className="px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg min-w-[145px]"
+                        >
+                          <option value="ALL">All Courses</option>
+                          {courses.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.title}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Filter by batch"
+                          value={studentBatchFilter}
+                          onChange={(e) => {
+                            setStudentBatchFilter(e.target.value);
+                            setStudentDaysFilter('ALL');
+                            setStudentTimingFilter('ALL');
+                          }}
+                          className="px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg min-w-[145px]"
+                        >
+                          <option value="ALL">All Batches</option>
+                          {studentFilterBatches.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Filter by class days"
+                          value={studentDaysFilter}
+                          onChange={(e) => setStudentDaysFilter(e.target.value)}
+                          className="px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg min-w-[135px]"
+                        >
+                          <option value="ALL">Class Days</option>
+                          {studentClassDaysOptions.map((d) => (
+                            <option key={d} value={d}>
+                              {d}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Filter by class timing"
+                          value={studentTimingFilter}
+                          onChange={(e) => setStudentTimingFilter(e.target.value)}
+                          className="px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg min-w-[145px]"
+                        >
+                          <option value="ALL">Class Timing</option>
+                          {studentClassTimingOptions.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
+                        </select>
                       </div>
+                      {canAddStudents && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('add-student')}
+                          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg shrink-0"
+                        >
+                          <Plus className="w-4 h-4" />
+                          Add Student
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-medium">
                         {(['all', 'active', 'inactive'] as const).map((tab) => (
                           <button
@@ -2008,17 +2181,24 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                           </button>
                         ))}
                       </div>
+                      {(studentCourseFilter !== 'ALL' ||
+                        studentBatchFilter !== 'ALL' ||
+                        studentDaysFilter !== 'ALL' ||
+                        studentTimingFilter !== 'ALL') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStudentCourseFilter('ALL');
+                            setStudentBatchFilter('ALL');
+                            setStudentDaysFilter('ALL');
+                            setStudentTimingFilter('ALL');
+                          }}
+                          className="text-xs font-medium text-[#1D4ED8] hover:underline"
+                        >
+                          Clear dropdown filters
+                        </button>
+                      )}
                     </div>
-                    {canAddStudents && (
-                      <button
-                        type="button"
-                        onClick={() => setSection('add-student')}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg shrink-0"
-                      >
-                        <Plus className="w-4 h-4" />
-                        Add Student
-                      </button>
-                    )}
                   </div>
 
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -2074,7 +2254,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                                 </td>
                                 <td className="px-4 py-3">
                                   <p className="text-slate-800">{s.courseName}</p>
-                                  <p className="text-xs text-slate-500">{s.batchName} · {s.classTiming}</p>
+                                  <p className="text-xs text-slate-500">
+                                    {[
+                                      s.batchName,
+                                      s.classDays || batchById.get(s.batchId)?.days,
+                                      s.classTiming,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </p>
                                 </td>
                                 <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-[#0B192C]">
                                   {formatPKR(s.netMonthlyFee)}
@@ -2186,6 +2374,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                 <AdmissionsSection
                   admissions={courseAdmissions}
                   courses={courses}
+                  batches={batches}
                   canManage={canAddStudents || canEditStudents}
                   canAddStudents={canAddStudents}
                   canDelete={canEditStudents || isOwner}
@@ -2312,7 +2501,18 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       <select
                         required
                         value={newSt.courseId}
-                        onChange={(e) => setNewSt({ ...newSt, courseId: e.target.value })}
+                        onChange={(e) => {
+                          const nextCourseId = e.target.value;
+                          const matching = batches.filter((b) => b.courseId === nextCourseId);
+                          const nextBatch = matching[0];
+                          setNewSt({
+                            ...newSt,
+                            courseId: nextCourseId,
+                            batchId: nextBatch?.id || '',
+                            classDays: nextBatch?.days || '',
+                            classTiming: nextBatch?.timing || '',
+                          });
+                        }}
                         className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="">Select course...</option>
@@ -2325,14 +2525,48 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                       <label className="block text-sm font-medium text-[#0B192C] mb-1">Batch</label>
                       <select
                         value={newSt.batchId}
-                        onChange={(e) => setNewSt({ ...newSt, batchId: e.target.value })}
+                        onChange={(e) => {
+                          const nextBatchId = e.target.value;
+                          const match = batches.find((b) => b.id === nextBatchId);
+                          setNewSt({
+                            ...newSt,
+                            batchId: nextBatchId,
+                            classDays: match?.days || '',
+                            classTiming: match?.timing || '',
+                          });
+                        }}
                         className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="">Default batch</option>
-                        {batches.map((b) => (
+                        {(newSt.courseId
+                          ? batches.filter((b) => b.courseId === newSt.courseId)
+                          : batches
+                        ).map((b) => (
                           <option key={b.id} value={b.id}>{b.name} ({b.timing})</option>
                         ))}
                       </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-[#0B192C] mb-1">Class Days</label>
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={newSt.classDays}
+                        onChange={(e) => setNewSt({ ...newSt, classDays: e.target.value })}
+                        placeholder="e.g. Mon, Tue, Wed, Thu"
+                        className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-[#0B192C] mb-1">Class Timing</label>
+                      <input
+                        type="text"
+                        maxLength={100}
+                        value={newSt.classTiming}
+                        onChange={(e) => setNewSt({ ...newSt, classTiming: e.target.value })}
+                        placeholder="e.g. 8:00 PM – 9:30 PM PKT"
+                        className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-[#0B192C] mb-1">Admission Date</label>
@@ -3287,6 +3521,17 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                   value={editingStudent.discount}
                   onChange={(e) => setEditingStudent({ ...editingStudent, discount: Number(e.target.value) })}
                   className="w-full px-3 py-2 font-mono text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Class Days</label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={editingStudent.classDays ?? batchById.get(editingStudent.batchId)?.days ?? ''}
+                  onChange={(e) => setEditingStudent({ ...editingStudent, classDays: e.target.value })}
+                  placeholder="e.g. Mon, Tue, Wed, Thu"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
               <div>

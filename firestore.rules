@@ -260,7 +260,8 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'registrationType', 'fullName', 'fatherName', 'cnic', 'cnicDigits', 'whatsappNumber',
           'dateOfBirth', 'age',
-          'courseId', 'courseName', 'courseFee', 'education', 'address', 'emergencyContact', 'photoUrl',
+          'courseId', 'courseName', 'courseFee', 'batchId', 'batchName', 'classDays', 'classTiming',
+          'education', 'address', 'emergencyContact', 'photoUrl',
           'photoStatus', 'photoFlags', 'photoQualitySummary', 'photoVerificationNote',
           'photoReuploadRequested', 'photoReviewedBy', 'photoReviewedAt',
           'status', 'adminNote', 'convertedStudentId', 'createdAt', 'updatedAt'
@@ -276,6 +277,10 @@ service cloud.firestore {
         && isValidId(d.courseId)
         && isStr(d.courseName, 2, 120)
         && isNum(d.courseFee, 0, 500000)
+        && isOptStr(d, 'batchId', 128)
+        && isOptStr(d, 'batchName', 120)
+        && isOptStr(d, 'classDays', 80)
+        && isOptStr(d, 'classTiming', 100)
         && isStr(d.education, 2, 120)
         && isOptStr(d, 'address', 300)
         && isOptStr(d, 'emergencyContact', 24)
@@ -304,7 +309,7 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'studentId', 'authUid', 'fullName', 'fatherName', 'cnic', 'cnicDigits',
           'loginEmail', 'phone', 'courseId', 'courseName', 'batchId', 'batchName',
-          'classTiming', 'admissionDate', 'monthlyFee', 'discount', 'scholarshipNote',
+          'classDays', 'classTiming', 'admissionDate', 'monthlyFee', 'discount', 'scholarshipNote',
           'netMonthlyFee', 'photoUrl', 'dateOfBirth', 'age', 'whatsappNumber', 'registrationType',
           'status', 'deactivatedReason', 'deactivatedAt',
           'mustChangePassword', 'passwordResetAt', 'passwordResetBy',
@@ -322,6 +327,7 @@ service cloud.firestore {
         && isStr(d.courseName, 1, 120)
         && isStr(d.batchId, 1, 128)
         && isStr(d.batchName, 1, 120)
+        && isOptStr(d, 'classDays', 80)
         && isStr(d.classTiming, 1, 100)
         && isStr(d.admissionDate, 8, 20)
         && isNum(d.monthlyFee, 0, 500000)
