@@ -271,8 +271,41 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
     });
   }
 
+  const reqUrl = new URL(req.url);
+  const authHeader = req.headers.get('authorization') || '';
+  const isHealthCheck =
+    req.method === 'GET' &&
+    (reqUrl.searchParams.get('health') === '1' || !authHeader.startsWith('Bearer '));
+
   // Check required Netlify environment variables BEFORE loading/initializing Admin SDK
   const missing = getMissingEnvVars();
+
+  // Safe GET health-check so direct endpoint confirms the function is deployed & running
+  // without exposing any credentials, emails, project IDs, or private keys.
+  if (isHealthCheck) {
+    if (missing.length > 0) {
+      console.warn('Missing Firebase Admin env vars (health check):', {
+        missing,
+        netlifyContext: getServerEnv('CONTEXT') || 'unknown',
+        ...getEnvRuntimeAvailability(),
+      });
+    }
+    return jsonResponse(req, 200, {
+      ok: true,
+      function: 'admin-reset-student-password',
+      runtime: 'netlify-functions-v2',
+      nodeVersion: typeof process !== 'undefined' ? process.version : 'unknown',
+      configured: missing.length === 0,
+      status: missing.length === 0 ? 'ready' : 'missing_env',
+      missingEnv: missing,
+      message:
+        missing.length === 0
+          ? 'Function is running and required Firebase Admin environment variables are present.'
+          : `Function is running, but missing Netlify server environment variable(s): ${missing.join(', ')}. Ensure "Functions" scope and "Production" context are enabled, then redeploy.`,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   if (missing.length > 0) {
     // Log variable names and runtime API presence only (never values)
     console.warn('Missing Firebase Admin env vars:', {
@@ -306,7 +339,6 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
   }
 
   // Verify Owner/Super Admin Firebase ID token
-  const authHeader = req.headers.get('authorization') || '';
   if (!authHeader.startsWith('Bearer ')) {
     return jsonResponse(req, 401, {
       error: 'Authentication required. Please sign in as the Owner/Super Admin.',

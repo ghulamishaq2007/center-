@@ -128,24 +128,58 @@ export function AdminResetPasswordModal({
 
       if (!response.ok) {
         if (response.status === 404 && !payload?.error) {
+          // Diagnose whether the function itself is missing or only the netlify.toml rewrite failed
+          try {
+            const probeRes = await fetch(
+              '/.netlify/functions/admin-reset-student-password?health=1',
+              { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store' }
+            );
+            const probeType = (probeRes.headers.get('content-type') || '').toLowerCase();
+            if (probeRes.ok && probeType.includes('application/json')) {
+              const probeData = (await probeRes.json()) as {
+                function?: string;
+                configured?: boolean;
+                missingEnv?: string[];
+              };
+              if (probeData.function === 'admin-reset-student-password') {
+                setError(
+                  `Rewrite not applied: the function IS deployed and running at /.netlify/functions/admin-reset-student-password, but the /api/admin/students/reset-password rewrite in netlify.toml is not active on this deploy.${
+                    probeData.configured === false && probeData.missingEnv?.length
+                      ? ` Also missing Firebase env var(s): ${probeData.missingEnv.join(', ')}.`
+                      : ''
+                  } Redeploy with the latest netlify.toml.`
+                );
+                return;
+              }
+            }
+          } catch {
+            // Fall through to generic not-deployed diagnostic
+          }
           setError(
-            'Password management endpoint (/api/admin/students/reset-password) was not found. Please deploy the latest site with netlify/functions/admin-reset-student-password.ts and verify your Netlify environment variables.'
+            'Function not deployed (HTTP 404): neither /api/admin/students/reset-password nor /.netlify/functions/admin-reset-student-password responded as a Netlify Function. Verify the production branch has the latest netlify/functions/admin-reset-student-password.ts (without config.path) and netlify.toml, then trigger "Clear cache and deploy site".'
           );
           return;
         }
         if (contentType.includes('text/html')) {
           setError(
-            'Received an HTML response instead of the password management API. Confirm that the Netlify Function /api/admin/students/reset-password is deployed correctly.'
+            'Rewrite not applied: /api/admin/students/reset-password returned HTML instead of JSON. Ensure the API rewrite in netlify.toml appears before the /* SPA fallback and redeploy.'
           );
           return;
         }
-        if (response.status === 502 && !payload?.error) {
+        if ((response.status === 502 || response.status === 504) && !payload?.error) {
           setError(
-            'The Netlify password function failed to start or respond (HTTP 502). Ensure NODE_VERSION=22 is set, trigger "Clear cache and deploy site" on Netlify, and check the admin-reset-student-password function logs.'
+            `Function runtime failure (HTTP ${response.status}): admin-reset-student-password failed to start or timed out. Check Netlify → Logs → Functions → admin-reset-student-password and confirm NODE_VERSION=22 is set.`
           );
           return;
         }
         setError(payload?.error || `Password update failed (HTTP ${response.status}).`);
+        return;
+      }
+
+      if (contentType.includes('text/html')) {
+        setError(
+          'Rewrite not applied: /api/admin/students/reset-password served the web app HTML page instead of the Netlify Function. Ensure netlify.toml routes /api/admin/students/reset-password before /* and redeploy.'
+        );
         return;
       }
 
