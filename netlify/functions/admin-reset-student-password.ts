@@ -1,4 +1,4 @@
-import type { Config, Context } from '@netlify/functions';
+import type { Context } from '@netlify/functions';
 import crypto from 'node:crypto';
 import type { App } from 'firebase-admin/app';
 
@@ -521,10 +521,6 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
     return jsonResponse(req, formatted.status, { code: formatted.code, error: formatted.message });
   }
 }
-
-export const config: Config = {
-  path: '/api/admin/students/reset-password',
-};
 
 export default async (req: Request, context: Context): Promise<Response> => {
   try {

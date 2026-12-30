@@ -122,9 +122,44 @@ export const PHOTO_FLAG_LABELS: Record<string, string> = {
 let faceLandmarkerPromise: Promise<FaceLandmarker> | null = null;
 let handLandmarkerPromise: Promise<HandLandmarker> | null = null;
 
+function isAiStudioPreviewHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    (lower.startsWith('ais-dev-') || lower.startsWith('ais-pre-')) &&
+    lower.endsWith('.run.app')
+  );
+}
+
+function isNetlifyHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower.endsWith('.netlify.app') || lower.endsWith('.netlify.live');
+}
+
 function resolveVerifyEndpoint(): string {
+  const path = '/api/verify-student-photo';
+  if (typeof window !== 'undefined' && isNetlifyHost(window.location.hostname)) {
+    return path;
+  }
   const rawBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  return rawBase ? `${rawBase}/api/verify-student-photo` : '/api/verify-student-photo';
+  if (!rawBase) return path;
+
+  try {
+    const parsed = new URL(rawBase);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return path;
+    }
+    if (typeof window !== 'undefined') {
+      if (parsed.origin === window.location.origin) {
+        return path;
+      }
+      if (isAiStudioPreviewHost(parsed.hostname)) {
+        return path;
+      }
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}${path}`;
+  } catch {
+    return path;
+  }
 }
 
 async function getFaceLandmarker(): Promise<FaceLandmarker> {
@@ -482,17 +517,36 @@ export async function revalidateStudentPhotoOnBackend(
   }
 
   const rawText = await response.text();
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
   let data: Partial<BackendPhotoVerdict> & { error?: string; code?: string } = {};
-  try {
-    data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-  } catch {
-    data = {};
+  if (rawText.trim() && contentType.includes('application/json')) {
+    try {
+      data = JSON.parse(rawText) as typeof data;
+    } catch {
+      data = {};
+    }
   }
 
   if (!response.ok) {
+    if (response.status === 404 && !data.error) {
+      throw new Error(
+        'Photo verification service (/api/verify-student-photo) is not deployed on this host yet. Please deploy netlify/functions/verify-student-photo.ts and redeploy the site.'
+      );
+    }
+    if (response.status === 502 && !data.error) {
+      throw new Error(
+        'Photo verification service is temporarily unavailable (HTTP 502). Please wait a moment and try again.'
+      );
+    }
     throw new Error(
       data.error ||
-        'Backend photograph verification failed. Please wait a moment and try uploading again.'
+        'Photo verification service is temporarily unavailable. Please wait a moment and try uploading again.'
+    );
+  }
+
+  if (!contentType.includes('application/json') || typeof data.passed !== 'boolean') {
+    throw new Error(
+      'Photo verification service returned an unexpected response and is temporarily unavailable. Please try again shortly.'
     );
   }
 
@@ -796,10 +850,15 @@ export async function analyzeStudentPhoto(file: File): Promise<PhotoVerification
     const errMessage =
       backendErr instanceof Error
         ? backendErr.message
-        : 'Backend photograph verification is unavailable right now.';
-    return buildRejectionResult({
-      reason: errMessage,
+        : 'Photo verification service is temporarily unavailable right now. Please wait a moment and try again.';
+    return {
+      passed: false,
+      status: 'rejected',
+      rejectionReason: errMessage,
       flags: ['detector_unavailable'],
+      flagCodes: 'detector_unavailable',
+      summary: `Verification unavailable: ${errMessage}`.slice(0, 400),
+      warnings: [errMessage],
       width,
       height,
       blurScore: globalQuality.blurScore,
@@ -808,7 +867,7 @@ export async function analyzeStudentPhoto(file: File): Promise<PhotoVerification
       confidenceScore: 0,
       faceDetectorAvailable,
       backendVerified: false,
-    });
+    };
   }
 
   if (!backendVerdict.passed || backendVerdict.decision === 'rejected') {
