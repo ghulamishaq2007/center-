@@ -645,6 +645,51 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["registrationId", "demoClassId", "cnicDigits", "mimeType", "size", "dataUrl", "createdAt"]
+    },
+    "StudentPhoto": {
+      "title": "StudentPhoto",
+      "description": "Student profile photo uploaded by admin in the Admin Panel, paired atomically with the student record in Firestore while Firebase Storage is not enabled.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "authUid", "mimeType", "size", "dataUrl", "createdAt", "updatedAt"]
+    },
+    "CourseImage": {
+      "title": "CourseImage",
+      "description": "Course cover image uploaded in the Admin Panel, paired with the courses document in Firestore so uploads work on static hosting (Netlify).",
+      "type": "object",
+      "properties": {
+        "courseId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["courseId", "mimeType", "size", "dataUrl", "createdAt", "updatedAt"]
+    },
+    "AssignmentFile": {
+      "title": "AssignmentFile",
+      "description": "Assignment task attachment uploaded in the Admin Panel, paired with the assignments document in Firestore so uploads work on static hosting (Netlify).",
+      "type": "object",
+      "properties": {
+        "assignmentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "application/pdf"] },
+        "fileType": { "type": "string", "enum": ["image", "pdf"] },
+        "size": { "type": "number" },
+        "dataUrl": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assignmentId", "fileName", "mimeType", "fileType", "size", "dataUrl", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -654,12 +699,15 @@
     "/settings/{settingId}": { "schema": "InstituteSettings", "description": "Institute & payment account configuration" },
     "/publicInfo/{docId}": { "schema": "PublicInfo", "description": "Public institute metadata for homepage" },
     "/courses/{courseId}": { "schema": "Course", "description": "Institute courses catalog" },
+    "/courseImages/{courseId}": { "schema": "CourseImage", "description": "Uploaded course cover images paired with courses docs" },
     "/admissions/{admissionId}": { "schema": "AdmissionApplication", "description": "Course admission requests submitted via homepage WhatsApp enrollment form" },
     "/admissionPhotos/{admissionId}": { "schema": "AdmissionPhoto", "description": "Student pictures paired atomically with course admission applications" },
     "/batches/{batchId}": { "schema": "Batch", "description": "Course batches and class timings" },
     "/students/{studentId}": { "schema": "Student", "description": "Private student profiles with PII" },
+    "/studentPhotos/{studentId}": { "schema": "StudentPhoto", "description": "Student profile photos uploaded via Admin Panel paired atomically with students docs" },
     "/attendance/{recordId}": { "schema": "AttendanceRecord", "description": "Daily attendance logs" },
     "/assignments/{assignmentId}": { "schema": "Assignment", "description": "Course and batch assignments" },
+    "/assignmentFiles/{assignmentId}": { "schema": "AssignmentFile", "description": "Uploaded assignment task attachments paired with assignments docs" },
     "/submissions/{submissionId}": { "schema": "Submission", "description": "Student assignment submissions" },
     "/submissionFiles/{submissionId}": { "schema": "SubmissionFile", "description": "Fallback assignment submission files for static hosting without Express uploads" },
     "/feeRecords/{feeId}": { "schema": "FeeRecord", "description": "Monthly fee records per student" },

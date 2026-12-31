@@ -193,6 +193,30 @@ service cloud.firestore {
       );
     }
 
+    function isSafeCourseImageUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-course-image://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
+    function isValidCourseImage(d) {
+      return d.keys().hasAll(['courseId', 'mimeType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['courseId', 'mimeType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && isValidId(d.courseId)
+        && d.mimeType in ['image/jpeg', 'image/png']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,'
+        )
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
     function isValidCourse(d) {
       return d.keys().hasAll(['title', 'code', 'duration', 'description', 'defaultFee', 'status', 'createdAt', 'updatedAt'])
         && d.keys().hasOnly(['title', 'code', 'category', 'duration', 'schedule', 'description', 'defaultFee', 'imageUrl', 'status', 'admissionsOpen', 'allowCourseChange', 'createdAt', 'updatedAt'])
@@ -203,7 +227,7 @@ service cloud.firestore {
         && isOptStr(d, 'schedule', 120)
         && isStr(d.description, 5, 800)
         && isNum(d.defaultFee, 0, 500000)
-        && (!( 'imageUrl' in d ) || isSafeUrl(d.imageUrl, 300))
+        && (!( 'imageUrl' in d ) || isSafeCourseImageUrl(d.imageUrl, 300))
         && d.status in ['active', 'archived']
         && isOptBool(d, 'admissionsOpen')
         && isOptBool(d, 'allowCourseChange')
@@ -228,9 +252,29 @@ service cloud.firestore {
 
     function isSafeStudentPhotoUrl(val, maxLen) {
       return isSafeUrl(val, maxLen) || (
-        val is string && val.size() <= maxLen &&
-        val.matches('^firestore-admission-photo://[a-zA-Z0-9_\\-]+$')
+        val is string && val.size() <= maxLen && (
+          val.matches('^firestore-admission-photo://[a-zA-Z0-9_\\-]+$') ||
+          val.matches('^firestore-student-photo://[a-zA-Z0-9_\\-]+$')
+        )
       );
+    }
+
+    function isValidStudentPhoto(d) {
+      return d.keys().hasAll(['studentId', 'authUid', 'mimeType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['studentId', 'authUid', 'mimeType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && isValidId(d.studentId) && d.studentId.size() <= 32
+        && isStr(d.authUid, 0, 128)
+        && d.mimeType in ['image/jpeg', 'image/png']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
+          d.dataUrl[0:22] == 'data:image/png;base64,'
+        )
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
     }
 
     function isValidAdmissionPhoto(d) {
@@ -366,6 +410,33 @@ service cloud.firestore {
         && d.updatedAt is timestamp;
     }
 
+    function isSafeAssignmentFileUrl(val, maxLen) {
+      return isSafeUrl(val, maxLen) || (
+        val is string && val.size() <= maxLen &&
+        val.matches('^firestore-assignment-file://[a-zA-Z0-9_\\-]+$')
+      );
+    }
+
+    function isValidAssignmentFile(d) {
+      return d.keys().hasAll(['assignmentId', 'fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['assignmentId', 'fileName', 'mimeType', 'fileType', 'size', 'dataUrl', 'createdAt', 'updatedAt'])
+        && isValidId(d.assignmentId)
+        && isStr(d.fileName, 1, 180)
+        && d.mimeType in ['image/jpeg', 'image/png', 'application/pdf']
+        && d.fileType in ['image', 'pdf']
+        && isNum(d.size, 1, 5242880)
+        && d.dataUrl is string
+        && d.dataUrl.size() >= 32
+        && d.dataUrl.size() <= 900000
+        && (
+          (d.mimeType == 'image/jpeg' && d.fileType == 'image' && d.dataUrl[0:23] == 'data:image/jpeg;base64,') ||
+          (d.mimeType == 'image/png' && d.fileType == 'image' && d.dataUrl[0:22] == 'data:image/png;base64,') ||
+          (d.mimeType == 'application/pdf' && d.fileType == 'pdf' && d.dataUrl[0:28] == 'data:application/pdf;base64,')
+        )
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
     function isValidAssignment(d) {
       return d.keys().hasAll(['title', 'description', 'courseId', 'courseName', 'batchId', 'batchName', 'dueDate', 'maxMarks', 'createdBy', 'createdAt', 'updatedAt'])
         && d.keys().hasOnly(['title', 'description', 'courseId', 'courseName', 'batchId', 'batchName', 'dueDate', 'maxMarks', 'attachmentUrl', 'attachmentName', 'status', 'createdBy', 'createdAt', 'updatedAt'])
@@ -377,7 +448,7 @@ service cloud.firestore {
         && isStr(d.batchName, 1, 120)
         && isStr(d.dueDate, 8, 20)
         && isNum(d.maxMarks, 1, 1000)
-        && (!( 'attachmentUrl' in d ) || isSafeUrl(d.attachmentUrl, 300))
+        && (!( 'attachmentUrl' in d ) || isSafeAssignmentFileUrl(d.attachmentUrl, 300))
         && isOptStr(d, 'attachmentName', 180)
         && (!('status' in d) || d.status in ['active', 'archived'])
         && isStr(d.createdBy, 1, 128)
@@ -875,6 +946,26 @@ service cloud.firestore {
       allow delete: if isValidId(courseId) && hasPerm('manageBatches');
     }
 
+    // 4b. Uploaded cover images for courses (public get for homepage catalog, list denied)
+    match /courseImages/{courseId} {
+      allow get: if isValidId(courseId);
+      allow list: if false;
+      allow create: if isValidId(courseId)
+        && hasPerm('manageBatches')
+        && isValidCourseImage(incoming())
+        && incoming().courseId == courseId
+        && existsAfter(/databases/$(database)/documents/courses/$(courseId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(courseId)
+        && hasPerm('manageBatches')
+        && isValidCourseImage(incoming())
+        && incoming().courseId == courseId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(courseId) && hasPerm('manageBatches');
+    }
+
     // 5. Batches
     match /batches/{batchId} {
       allow get: if isValidId(batchId) && isSignedIn();
@@ -919,6 +1010,30 @@ service cloud.firestore {
       allow delete: if isValidId(studentId) && isOwner();
     }
 
+    // 6b. Admin-uploaded student profile photos (paired atomically with students doc; private read to Owner, permitted staff, or owning active student)
+    match /studentPhotos/{studentId} {
+      allow get: if isValidId(studentId) && (
+        hasPerm('viewStudents') ||
+        hasPerm('addStudents') ||
+        isActiveStudentById(studentId)
+      );
+      allow list: if false;
+      allow create: if isValidId(studentId)
+        && hasPerm('addStudents')
+        && isValidStudentPhoto(incoming())
+        && incoming().studentId == studentId
+        && existsAfter(/databases/$(database)/documents/students/$(studentId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(studentId)
+        && hasPerm('editStudents')
+        && isValidStudentPhoto(incoming())
+        && incoming().studentId == studentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(studentId) && isOwner();
+    }
+
     // 7. Attendance records
     match /attendance/{recordId} {
       allow get: if isValidId(recordId) && (
@@ -948,6 +1063,26 @@ service cloud.firestore {
         && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isValidId(assignmentId) && hasPerm('manageAssignments') && isValidAssignment(incoming())
         && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isValidId(assignmentId) && hasPerm('manageAssignments');
+    }
+
+    // 8b. Assignment task attachments uploaded by admins (signed-in read only, no public access)
+    match /assignmentFiles/{assignmentId} {
+      allow get: if isValidId(assignmentId) && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(assignmentId)
+        && hasPerm('manageAssignments')
+        && isValidAssignmentFile(incoming())
+        && incoming().assignmentId == assignmentId
+        && existsAfter(/databases/$(database)/documents/assignments/$(assignmentId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(assignmentId)
+        && hasPerm('manageAssignments')
+        && isValidAssignmentFile(incoming())
+        && incoming().assignmentId == assignmentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
       allow delete: if isValidId(assignmentId) && hasPerm('manageAssignments');
     }
 

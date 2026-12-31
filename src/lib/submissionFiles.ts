@@ -2,14 +2,20 @@ import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firest
 import { db } from './firebase';
 import {
   ADMISSION_PHOTO_SCHEME,
+  ASSIGNMENT_FILE_SCHEME,
+  COURSE_IMAGE_SCHEME,
   DEMO_IMAGE_SCHEME,
   DEMO_REG_PHOTO_SCHEME,
   PAYMENT_FILE_SCHEME,
+  STUDENT_PHOTO_SCHEME,
   SUBMISSION_FILE_SCHEME,
   getAdmissionPhotoId,
+  getAssignmentFileId,
+  getCourseImageId,
   getDemoImageId,
   getDemoRegPhotoId,
   getPaymentFileId,
+  getStudentPhotoId,
   getSubmissionFileId,
 } from './utils';
 
@@ -351,6 +357,40 @@ export function cacheAdmissionPhotoBlobUrl(admissionId: string, dataUrl: string)
   blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
 }
 
+export async function prepareStudentPhotoPayload(file: File): Promise<{
+  mimeType: 'image/jpeg' | 'image/png';
+  size: number;
+  dataUrl: string;
+}> {
+  if (!file || file.size === 0) {
+    throw new Error('Please select a valid student photo.');
+  }
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  const typeLower = (file.type || '').toLowerCase();
+  const isAllowed =
+    ['jpg', 'jpeg', 'png'].includes(ext) ||
+    ['image/jpeg', 'image/jpg', 'image/png'].includes(typeLower);
+  if (!isAllowed) {
+    throw new Error('Only JPG, JPEG, and PNG images are allowed for Student Photo.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Student Photo must be 5 MB or smaller.');
+  }
+  const prepared = await prepareImageDataUrl(file);
+  return {
+    mimeType: prepared.mimeType,
+    size: file.size,
+    dataUrl: prepared.dataUrl,
+  };
+}
+
+export function cacheStudentPhotoBlobUrl(studentId: string, dataUrl: string): void {
+  const cacheKey = `student:${studentId}`;
+  const prev = blobUrlCache.get(cacheKey);
+  if (prev) URL.revokeObjectURL(prev);
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+}
+
 export async function prepareDemoImagePayload(file: File): Promise<{
   mimeType: 'image/jpeg' | 'image/png';
   size: number;
@@ -392,13 +432,131 @@ export function cacheDemoRegPhotoBlobUrl(registrationId: string, dataUrl: string
   blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
 }
 
+export async function prepareCourseImagePayload(file: File): Promise<{
+  mimeType: 'image/jpeg' | 'image/png';
+  size: number;
+  dataUrl: string;
+}> {
+  if (!file || file.size === 0) {
+    throw new Error('Please select a valid course image.');
+  }
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  const typeLower = (file.type || '').toLowerCase();
+  const isAllowed =
+    ['jpg', 'jpeg', 'png'].includes(ext) ||
+    ['image/jpeg', 'image/jpg', 'image/png'].includes(typeLower);
+  if (!isAllowed) {
+    throw new Error('Only JPG, JPEG, and PNG images are allowed for Course Image.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Course Image must be 5 MB or smaller.');
+  }
+  const prepared = await prepareImageDataUrl(file);
+  return {
+    mimeType: prepared.mimeType,
+    size: file.size,
+    dataUrl: prepared.dataUrl,
+  };
+}
+
+export function cacheCourseImageBlobUrl(courseId: string, dataUrl: string): void {
+  const cacheKey = `course:${courseId}`;
+  const prev = blobUrlCache.get(cacheKey);
+  if (prev) URL.revokeObjectURL(prev);
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+}
+
+export async function prepareAssignmentFilePayload(file: File): Promise<{
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'application/pdf';
+  fileType: 'image' | 'pdf';
+  size: number;
+  dataUrl: string;
+}> {
+  if (!file || file.size === 0) {
+    throw new Error('Please select a valid assignment attachment.');
+  }
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  const typeLower = (file.type || '').toLowerCase();
+  const isPdf = ext === 'pdf' || typeLower === 'application/pdf';
+  const isImg =
+    ['jpg', 'jpeg', 'png'].includes(ext) ||
+    ['image/jpeg', 'image/jpg', 'image/png'].includes(typeLower);
+
+  if (!isPdf && !isImg) {
+    throw new Error(
+      'On static hosting, assignment attachments support JPG, JPEG, PNG images and PDF files (up to 600 KB). Please convert DOC/DOCX files to PDF before uploading.'
+    );
+  }
+
+  let dataUrl = '';
+  let mimeType: 'image/jpeg' | 'image/png' | 'application/pdf';
+  let fileType: 'image' | 'pdf';
+
+  if (isPdf) {
+    if (file.size > 620_000) {
+      throw new Error(
+        'PDF assignment attachments on static hosting are limited to 600 KB. Please compress the PDF or upload a JPG/PNG image.'
+      );
+    }
+    const raw = await readFileAsDataUrl(file);
+    const normalized = raw.startsWith('data:application/pdf;base64,')
+      ? raw
+      : `data:application/pdf;base64,${raw.split(',')[1] || ''}`;
+    if (normalized.length > MAX_DATA_URL_LENGTH || !normalized.includes(';base64,')) {
+      throw new Error(
+        'PDF assignment attachments on static hosting are limited to 600 KB. Please compress the PDF or upload a JPG/PNG image.'
+      );
+    }
+    dataUrl = normalized;
+    mimeType = 'application/pdf';
+    fileType = 'pdf';
+  } else {
+    if (file.size > 5 * 1024 * 1024) {
+      throw new Error('Assignment image attachment must be 5 MB or smaller.');
+    }
+    const prepared = await prepareImageDataUrl(file);
+    dataUrl = prepared.dataUrl;
+    mimeType = prepared.mimeType;
+    fileType = 'image';
+  }
+
+  const cleanName = file.name.replace(/[^a-zA-Z0-9._\- ]/g, '_').slice(0, 140) || 'assignment_file';
+  return {
+    name: cleanName,
+    mimeType,
+    fileType,
+    size: file.size,
+    dataUrl,
+  };
+}
+
+export function cacheAssignmentFileBlobUrl(assignmentId: string, dataUrl: string): void {
+  const cacheKey = `assignment:${assignmentId}`;
+  const prev = blobUrlCache.get(cacheKey);
+  if (prev) URL.revokeObjectURL(prev);
+  blobUrlCache.set(cacheKey, URL.createObjectURL(dataUrlToBlob(dataUrl)));
+}
+
 export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string> {
   const isPayment = fileUrl.startsWith(PAYMENT_FILE_SCHEME);
   const isSubmission = fileUrl.startsWith(SUBMISSION_FILE_SCHEME);
   const isAdmissionPhoto = fileUrl.startsWith(ADMISSION_PHOTO_SCHEME);
+  const isStudentPhoto = fileUrl.startsWith(STUDENT_PHOTO_SCHEME);
   const isDemoRegPhoto = fileUrl.startsWith(DEMO_REG_PHOTO_SCHEME);
   const isDemoImage = fileUrl.startsWith(DEMO_IMAGE_SCHEME);
-  if (!isPayment && !isSubmission && !isAdmissionPhoto && !isDemoRegPhoto && !isDemoImage) {
+  const isCourseImage = fileUrl.startsWith(COURSE_IMAGE_SCHEME);
+  const isAssignmentFile = fileUrl.startsWith(ASSIGNMENT_FILE_SCHEME);
+  if (
+    !isPayment &&
+    !isSubmission &&
+    !isAdmissionPhoto &&
+    !isStudentPhoto &&
+    !isDemoRegPhoto &&
+    !isDemoImage &&
+    !isCourseImage &&
+    !isAssignmentFile
+  ) {
     return fileUrl;
   }
 
@@ -406,10 +564,16 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? getPaymentFileId(fileUrl)
     : isAdmissionPhoto
     ? getAdmissionPhotoId(fileUrl)
+    : isStudentPhoto
+    ? getStudentPhotoId(fileUrl)
     : isDemoRegPhoto
     ? getDemoRegPhotoId(fileUrl)
     : isDemoImage
     ? getDemoImageId(fileUrl)
+    : isCourseImage
+    ? getCourseImageId(fileUrl)
+    : isAssignmentFile
+    ? getAssignmentFileId(fileUrl)
     : getSubmissionFileId(fileUrl);
   if (!docId) {
     throw new Error('Invalid stored file reference.');
@@ -418,10 +582,16 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? `payment:${docId}`
     : isAdmissionPhoto
     ? `admission:${docId}`
+    : isStudentPhoto
+    ? `student:${docId}`
     : isDemoRegPhoto
     ? `demoReg:${docId}`
     : isDemoImage
     ? `demo:${docId}`
+    : isCourseImage
+    ? `course:${docId}`
+    : isAssignmentFile
+    ? `assignment:${docId}`
     : docId;
   const existing = blobUrlCache.get(cacheKey);
   if (existing) return existing;
@@ -430,10 +600,16 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     ? 'paymentProofFiles'
     : isAdmissionPhoto
     ? 'admissionPhotos'
+    : isStudentPhoto
+    ? 'studentPhotos'
     : isDemoRegPhoto
     ? 'demoRegistrationPhotos'
     : isDemoImage
     ? 'demoClassImages'
+    : isCourseImage
+    ? 'courseImages'
+    : isAssignmentFile
+    ? 'assignmentFiles'
     : 'submissionFiles';
   let snap;
   try {
@@ -445,20 +621,28 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
       throw new Error(
         isPayment
           ? 'Permission denied while accessing this payment screenshot. Verify your account has permission to view payment proofs.'
-          : isAdmissionPhoto || isDemoRegPhoto
+          : isAdmissionPhoto || isStudentPhoto || isDemoRegPhoto
           ? 'Permission denied while accessing this student picture.'
           : isDemoImage
           ? 'Unable to display this demo class image.'
+          : isCourseImage
+          ? 'Unable to display this course image.'
+          : isAssignmentFile
+          ? 'Permission denied while accessing this assignment attachment.'
           : 'Permission denied while accessing this submission file.'
       );
     }
     throw new Error(
       isPayment
         ? 'Unable to load the payment screenshot from the database. Please try again.'
-        : isAdmissionPhoto || isDemoRegPhoto
+        : isAdmissionPhoto || isStudentPhoto || isDemoRegPhoto
         ? 'Unable to load the student picture from the database. Please try again.'
         : isDemoImage
         ? 'Unable to load the demo class image from the database.'
+        : isCourseImage
+        ? 'Unable to load the course image from the database.'
+        : isAssignmentFile
+        ? 'Unable to load the assignment attachment from the database. Please try again.'
         : 'Unable to load the submission file from the database. Please try again.'
     );
   }
@@ -466,10 +650,14 @@ export async function resolveSubmissionBlobUrl(fileUrl: string): Promise<string>
     throw new Error(
       isPayment
         ? 'Payment screenshot file is missing from the database for this record.'
-        : isAdmissionPhoto || isDemoRegPhoto
+        : isAdmissionPhoto || isStudentPhoto || isDemoRegPhoto
         ? 'Student picture could not be found in the database.'
         : isDemoImage
         ? 'Demo class image could not be found.'
+        : isCourseImage
+        ? 'Course image could not be found.'
+        : isAssignmentFile
+        ? 'Assignment attachment file is missing from the database for this record.'
         : 'Submission file is missing from the database for this record.'
     );
   }

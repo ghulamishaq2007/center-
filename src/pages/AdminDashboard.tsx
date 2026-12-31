@@ -38,6 +38,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -47,7 +48,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Bar,
   BarChart,
@@ -87,7 +88,6 @@ import {
   db,
   handleFirestoreError,
   secondaryAuth,
-  uploadFileSecurely,
 } from '../lib/firebase';
 import {
   DEFAULT_SETTINGS,
@@ -105,6 +105,14 @@ import {
 } from '../lib/passwordVault';
 import { ROLE_META } from '../lib/staffConfig';
 import { logStaffActivity } from '../lib/staffService';
+import {
+  cacheAssignmentFileBlobUrl,
+  cacheCourseImageBlobUrl,
+  cacheStudentPhotoBlobUrl,
+  prepareAssignmentFilePayload,
+  prepareCourseImagePayload,
+  prepareStudentPhotoPayload,
+} from '../lib/submissionFiles';
 import type {
   AdmissionApplication,
   AppRoute,
@@ -123,8 +131,11 @@ import type {
   Submission,
 } from '../lib/types';
 import {
+  ASSIGNMENT_FILE_SCHEME,
   COURSE_IMAGES,
+  COURSE_IMAGE_SCHEME,
   INSTITUTE_NAME,
+  STUDENT_PHOTO_SCHEME,
   buildDueDate,
   cleanCnicDigits,
   cnicToSyntheticEmail,
@@ -136,10 +147,11 @@ import {
   generateDocId,
   generateStudentId,
   getSubmissionStatusMeta,
+  isCourseImageRef,
   isImageFile,
   isPdfFile,
   isSubmissionFileRef,
-  isValidHttpOrUploadUrl,
+  isValidCourseImageUrl,
   isValidStudentPhotoUrl,
   isValidSubmissionFileUrl,
 } from '../lib/utils';
@@ -254,6 +266,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     issueVoucher: true,
   });
   const [newStPhoto, setNewStPhoto] = useState<File | null>(null);
+  const newStPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const [addStBusy, setAddStBusy] = useState(false);
   const [addStError, setAddStError] = useState('');
 
@@ -741,7 +754,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
   const handleAddStudent = async (e: FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || addStBusy) return;
     setAddStError('');
 
     const cnicDigits = cleanCnicDigits(newSt.cnic);
@@ -768,9 +781,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     setAddStBusy(true);
     try {
       let photoUrl = convertingAdmissionPhotoUrl;
+      let preparedPhoto: { mimeType: 'image/jpeg' | 'image/png'; size: number; dataUrl: string } | null = null;
       if (newStPhoto) {
-        const uploaded = await uploadFileSecurely(newStPhoto, 'photo');
-        photoUrl = uploaded.url;
+        // Validate & compress photo into Firestore-safe data URL BEFORE creating Auth user or DB records
+        preparedPhoto = await prepareStudentPhotoPayload(newStPhoto);
+        photoUrl = `${STUDENT_PHOTO_SCHEME}${newId}`;
       }
 
       // Attempt to provision Firebase Auth account via secondary app (so admin stays signed in)
@@ -876,7 +891,23 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         });
       }
 
+      if (preparedPhoto) {
+        batch.set(doc(db, 'studentPhotos', newId), {
+          studentId: newId,
+          authUid,
+          mimeType: preparedPhoto.mimeType,
+          size: preparedPhoto.size,
+          dataUrl: preparedPhoto.dataUrl,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       await batch.commit();
+
+      if (preparedPhoto) {
+        cacheStudentPhotoBlobUrl(newId, preparedPhoto.dataUrl);
+      }
 
       if (convertingAdmissionId) {
         try {
@@ -925,6 +956,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         issueVoucher: true,
       });
       setNewStPhoto(null);
+      if (newStPhotoInputRef.current) {
+        newStPhotoInputRef.current.value = '';
+      }
       showToast(`Student enrolled with ID ${newId}.${authNote}`);
       setSection(canSeeStudents ? 'students' : 'dashboard');
       await loadAll();
@@ -1121,11 +1155,16 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
 
     setCourseSaving(true);
     try {
+      const targetCourseId = editingCourse
+        ? editingCourse.id
+        : code.toLowerCase().replace(/[^a-z0-9\-]/g, '') || generateDocId('crs');
+
       let imageUrl = courseForm.imageUrl.trim();
+      let preparedCourseImage: Awaited<ReturnType<typeof prepareCourseImagePayload>> | null = null;
       if (courseImageFile) {
-        const uploaded = await uploadFileSecurely(courseImageFile, 'photo');
-        imageUrl = uploaded.url;
-      } else if (imageUrl && !isValidHttpOrUploadUrl(imageUrl)) {
+        preparedCourseImage = await prepareCourseImagePayload(courseImageFile);
+        imageUrl = `${COURSE_IMAGE_SCHEME}${targetCourseId}`;
+      } else if (imageUrl && !isValidCourseImageUrl(imageUrl)) {
         setCourseError('Course image URL must start with https:// or be an uploaded file.');
         setCourseSaving(false);
         return;
@@ -1145,29 +1184,61 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         allowCourseChange: courseForm.allowCourseChange,
       };
 
+      const batch = writeBatch(db);
       if (editingCourse) {
-        await updateDoc(doc(db, 'courses', editingCourse.id), {
+        batch.update(doc(db, 'courses', targetCourseId), {
           ...payload,
           updatedAt: serverTimestamp(),
         });
-        await logStaffActivity(auditActor, {
-          action: 'course_updated',
-          targetType: 'courses',
-          targetId: editingCourse.id,
-          details: `Updated course "${payload.title}" (${payload.code}) — Admissions ${payload.admissionsOpen ? 'Open' : 'Closed'}.`,
-        });
-        showToast('Course updated. Public website refreshed.');
       } else {
-        const id = code.toLowerCase().replace(/[^a-z0-9\-]/g, '') || generateDocId('crs');
-        await setDoc(doc(db, 'courses', id), {
+        batch.set(doc(db, 'courses', targetCourseId), {
           ...payload,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+      }
+
+      if (preparedCourseImage) {
+        const courseImgRef = doc(db, 'courseImages', targetCourseId);
+        const existingImgSnap = editingCourse ? await getDoc(courseImgRef) : null;
+        if (existingImgSnap && existingImgSnap.exists()) {
+          batch.update(courseImgRef, {
+            courseId: targetCourseId,
+            mimeType: preparedCourseImage.mimeType,
+            size: preparedCourseImage.size,
+            dataUrl: preparedCourseImage.dataUrl,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(courseImgRef, {
+            courseId: targetCourseId,
+            mimeType: preparedCourseImage.mimeType,
+            size: preparedCourseImage.size,
+            dataUrl: preparedCourseImage.dataUrl,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      await batch.commit();
+      if (preparedCourseImage) {
+        cacheCourseImageBlobUrl(targetCourseId, preparedCourseImage.dataUrl);
+      }
+
+      if (editingCourse) {
+        await logStaffActivity(auditActor, {
+          action: 'course_updated',
+          targetType: 'courses',
+          targetId: targetCourseId,
+          details: `Updated course "${payload.title}" (${payload.code}) — Admissions ${payload.admissionsOpen ? 'Open' : 'Closed'}.`,
+        });
+        showToast('Course updated. Public website refreshed.');
+      } else {
         await logStaffActivity(auditActor, {
           action: 'course_created',
           targetType: 'courses',
-          targetId: id,
+          targetId: targetCourseId,
           details: `Created course "${payload.title}" (${payload.code}).`,
         });
         showToast('Course added and published to the homepage.');
@@ -1597,12 +1668,14 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     if (!user) return;
     setAsgBusy(true);
     try {
+      const targetAsgId = editingAsg ? editingAsg.id : generateDocId('asg');
       let attachmentUrl = editingAsg?.attachmentUrl || '';
       let attachmentName = editingAsg?.attachmentName || '';
+      let preparedAsgFile: Awaited<ReturnType<typeof prepareAssignmentFilePayload>> | null = null;
       if (asgFile) {
-        const up = await uploadFileSecurely(asgFile, 'assignment');
-        attachmentUrl = up.url;
-        attachmentName = up.name;
+        preparedAsgFile = await prepareAssignmentFilePayload(asgFile);
+        attachmentUrl = `${ASSIGNMENT_FILE_SCHEME}${targetAsgId}`;
+        attachmentName = preparedAsgFile.name;
       }
       const crs = courses.find((c) => c.id === asgForm.courseId);
       const bch = batches.find((b) => b.id === asgForm.batchId);
@@ -1611,7 +1684,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       const cleanTitle = asgForm.title.trim().slice(0, 160);
 
       if (editingAsg) {
-        await updateDoc(doc(db, 'assignments', editingAsg.id), {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'assignments', targetAsgId), {
           title: cleanTitle,
           description: asgForm.description.trim().slice(0, 2000),
           courseId: targetCourseId,
@@ -1624,10 +1698,40 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           attachmentName,
           updatedAt: serverTimestamp(),
         });
+        if (preparedAsgFile) {
+          const asgFileRef = doc(db, 'assignmentFiles', targetAsgId);
+          const existingFileSnap = await getDoc(asgFileRef);
+          if (existingFileSnap.exists()) {
+            batch.update(asgFileRef, {
+              assignmentId: targetAsgId,
+              fileName: preparedAsgFile.name,
+              mimeType: preparedAsgFile.mimeType,
+              fileType: preparedAsgFile.fileType,
+              size: preparedAsgFile.size,
+              dataUrl: preparedAsgFile.dataUrl,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(asgFileRef, {
+              assignmentId: targetAsgId,
+              fileName: preparedAsgFile.name,
+              mimeType: preparedAsgFile.mimeType,
+              fileType: preparedAsgFile.fileType,
+              size: preparedAsgFile.size,
+              dataUrl: preparedAsgFile.dataUrl,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+        if (preparedAsgFile) {
+          cacheAssignmentFileBlobUrl(targetAsgId, preparedAsgFile.dataUrl);
+        }
         await logStaffActivity(auditActor, {
           action: 'assignment_updated',
           targetType: 'assignments',
-          targetId: editingAsg.id,
+          targetId: targetAsgId,
           details: `Updated assignment "${cleanTitle}" (${bch?.name || 'All Batches'}).`,
         });
         setAsgModalOpen(false);
@@ -1638,7 +1742,6 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         return;
       }
 
-      const id = generateDocId('asg');
       const matchingStudents = students.filter(
         (s) =>
           s.status === 'active' &&
@@ -1648,7 +1751,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       );
 
       const batch = writeBatch(db);
-      batch.set(doc(db, 'assignments', id), {
+      batch.set(doc(db, 'assignments', targetAsgId), {
         title: cleanTitle,
         description: asgForm.description.trim().slice(0, 2000),
         courseId: targetCourseId,
@@ -1665,6 +1768,19 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         updatedAt: serverTimestamp(),
       });
 
+      if (preparedAsgFile) {
+        batch.set(doc(db, 'assignmentFiles', targetAsgId), {
+          assignmentId: targetAsgId,
+          fileName: preparedAsgFile.name,
+          mimeType: preparedAsgFile.mimeType,
+          fileType: preparedAsgFile.fileType,
+          size: preparedAsgFile.size,
+          dataUrl: preparedAsgFile.dataUrl,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       // Notify only students belonging to the targeted course/batch
       matchingStudents.slice(0, 400).forEach((s) => {
         const ntfId = generateDocId('ntf');
@@ -1675,7 +1791,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
           message: `Assignment "${cleanTitle}" has been posted for ${bch?.name || crs?.title || 'your batch'}. Submission deadline: ${asgForm.dueDate}.`.slice(0, 600),
           type: 'assignment',
           read: false,
-          relatedId: id,
+          relatedId: targetAsgId,
           relatedType: 'assignment',
           createdBy: user.uid,
           createdAt: serverTimestamp(),
@@ -1683,10 +1799,13 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       });
 
       await batch.commit();
+      if (preparedAsgFile) {
+        cacheAssignmentFileBlobUrl(targetAsgId, preparedAsgFile.dataUrl);
+      }
       await logStaffActivity(auditActor, {
         action: 'assignment_created',
         targetType: 'assignments',
-        targetId: id,
+        targetId: targetAsgId,
         details: `Published assignment "${cleanTitle}" (${bch?.name || 'All Batches'}), due ${asgForm.dueDate}.`,
       });
 
@@ -2686,6 +2805,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                         </div>
                       )}
                       <input
+                        ref={newStPhotoInputRef}
                         type="file"
                         accept="image/jpeg,image/png"
                         onChange={(e) => setNewStPhoto(e.target.files?.[0] || null)}
@@ -2785,11 +2905,19 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
                         const isOpen = c.admissionsOpen !== false;
                         const isArchived = c.status === 'archived';
                         const linked = getCourseLinkedCounts(c);
-                        const imgSrc = isValidHttpOrUploadUrl(c.imageUrl) ? c.imageUrl : COURSE_IMAGES.web;
+                        const imgSrc = isValidCourseImageUrl(c.imageUrl) ? c.imageUrl : COURSE_IMAGES.web;
                         return (
                           <div key={c.id} className={`bg-white border rounded-xl overflow-hidden flex flex-col ${isArchived ? 'border-slate-300 opacity-90' : 'border-slate-200'}`}>
                             <div className="relative h-36 bg-slate-100">
-                              <img src={imgSrc} alt={c.title} className="w-full h-full object-cover" />
+                              {isCourseImageRef(imgSrc) ? (
+                                <SubmissionFileThumb
+                                  fileUrl={imgSrc}
+                                  alt={c.title}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <img src={imgSrc} alt={c.title} className="w-full h-full object-cover" />
+                              )}
                               <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
                                 {isArchived && (
                                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-white">
@@ -4316,9 +4444,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
             <label className="block text-xs font-medium text-slate-600 mb-1">
               {editingAsg?.attachmentName
                 ? `Replace Attachment (current: ${editingAsg.attachmentName})`
-                : 'Attach File (PDF, image, DOC/DOCX, optional)'}
+                : 'Attach File (PDF up to 600 KB or JPG/PNG image, optional)'}
             </label>
-            <input type="file" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx" onChange={(e) => setAsgFile(e.target.files?.[0] || null)} className="w-full text-sm text-slate-600" />
+            <input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={(e) => setAsgFile(e.target.files?.[0] || null)} className="w-full text-sm text-slate-600" />
           </div>
           <div className="flex justify-end gap-2">
             <button

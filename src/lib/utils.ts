@@ -293,8 +293,24 @@ export function getDemoRegPhotoId(url: string | undefined): string {
   return url.slice(DEMO_REG_PHOTO_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
 }
 
+export const STUDENT_PHOTO_SCHEME = 'firestore-student-photo://';
+
+export function isStudentPhotoRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(STUDENT_PHOTO_SCHEME));
+}
+
+export function getStudentPhotoId(url: string | undefined): string {
+  if (!url || !url.startsWith(STUDENT_PHOTO_SCHEME)) return '';
+  return url.slice(STUDENT_PHOTO_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
 export function isValidStudentPhotoUrl(url: string | undefined): url is string {
-  return isValidHttpOrUploadUrl(url) || isAdmissionPhotoRef(url) || isDemoRegPhotoRef(url);
+  return (
+    isValidHttpOrUploadUrl(url) ||
+    isAdmissionPhotoRef(url) ||
+    isDemoRegPhotoRef(url) ||
+    isStudentPhotoRef(url)
+  );
 }
 
 export const DEMO_IMAGE_SCHEME = 'firestore-demo-image://';
@@ -310,6 +326,36 @@ export function getDemoImageId(url: string | undefined): string {
 
 export function isValidDemoImageUrl(url: string | undefined): url is string {
   return isValidHttpOrUploadUrl(url) || isDemoImageRef(url);
+}
+
+export const COURSE_IMAGE_SCHEME = 'firestore-course-image://';
+
+export function isCourseImageRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(COURSE_IMAGE_SCHEME));
+}
+
+export function getCourseImageId(url: string | undefined): string {
+  if (!url || !url.startsWith(COURSE_IMAGE_SCHEME)) return '';
+  return url.slice(COURSE_IMAGE_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
+export function isValidCourseImageUrl(url: string | undefined): url is string {
+  return isValidHttpOrUploadUrl(url) || isCourseImageRef(url);
+}
+
+export const ASSIGNMENT_FILE_SCHEME = 'firestore-assignment-file://';
+
+export function isAssignmentFileRef(url: string | undefined): boolean {
+  return Boolean(url && url.startsWith(ASSIGNMENT_FILE_SCHEME));
+}
+
+export function getAssignmentFileId(url: string | undefined): string {
+  if (!url || !url.startsWith(ASSIGNMENT_FILE_SCHEME)) return '';
+  return url.slice(ASSIGNMENT_FILE_SCHEME.length).replace(/[^a-zA-Z0-9_\-]/g, '');
+}
+
+export function isValidAssignmentFileUrl(url: string | undefined): url is string {
+  return isValidHttpOrUploadUrl(url) || isAssignmentFileRef(url);
 }
 
 export function formatDemoDate(dateStr: string): string {

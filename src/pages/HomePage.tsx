@@ -15,6 +15,7 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import { AdmissionModal } from '../components/AdmissionModal';
 import { BrandMark } from '../components/BrandMark';
+import { SubmissionFileThumb } from '../components/SubmissionFileLink';
 import { createContactInquiry, loadPublicInfo, subscribePublicCourses } from '../lib/firestoreService';
 import type { AppRoute, Course, PublicInfo } from '../lib/types';
 import {
@@ -24,7 +25,8 @@ import {
   INSTITUTE_MOTTO,
   INSTITUTE_NAME,
   formatPKR,
-  isValidHttpOrUploadUrl,
+  isCourseImageRef,
+  isValidCourseImageUrl,
 } from '../lib/utils';
 
 export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void }) {
@@ -400,7 +402,7 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
             <div className="mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
               {courses.map((course, idx) => {
                 const imgSrc =
-                  isValidHttpOrUploadUrl(course.imageUrl)
+                  isValidCourseImageUrl(course.imageUrl)
                     ? course.imageUrl
                     : Object.values(COURSE_IMAGES)[idx % 3];
                 const isOpen = course.admissionsOpen !== false;
@@ -410,12 +412,20 @@ export function HomePage({ onNavigate }: { onNavigate: (route: AppRoute) => void
                     className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
                   >
                     <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
-                      <img
-                        src={imgSrc}
-                        alt={course.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                      {isCourseImageRef(imgSrc) ? (
+                        <SubmissionFileThumb
+                          fileUrl={imgSrc}
+                          alt={course.title}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={imgSrc}
+                          alt={course.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      )}
                       <span
                         className={`absolute top-3 right-3 text-xs font-semibold px-2.5 py-1 rounded border ${
                           isOpen

@@ -4,9 +4,15 @@ import { resolveSubmissionBlobUrl } from '../lib/submissionFiles';
 import {
   buildUploadDownloadUrl,
   isAdmissionPhotoRef,
+  isAssignmentFileRef,
+  isCourseImageRef,
   isDemoImageRef,
+  isDemoRegPhotoRef,
   isPaymentFileRef,
+  isStudentPhotoRef,
   isSubmissionFileRef,
+  isValidAssignmentFileUrl,
+  isValidCourseImageUrl,
   isValidDemoImageUrl,
   isValidPaymentFileUrl,
   isValidStudentPhotoUrl,
@@ -18,7 +24,11 @@ function isFirestoreFileRef(url: string | undefined): boolean {
     isSubmissionFileRef(url) ||
     isPaymentFileRef(url) ||
     isAdmissionPhotoRef(url) ||
-    isDemoImageRef(url)
+    isStudentPhotoRef(url) ||
+    isDemoRegPhotoRef(url) ||
+    isDemoImageRef(url) ||
+    isCourseImageRef(url) ||
+    isAssignmentFileRef(url)
   );
 }
 
@@ -27,7 +37,9 @@ function isAnyValidFileUrl(url: string | undefined): boolean {
     isValidSubmissionFileUrl(url) ||
     isValidPaymentFileUrl(url) ||
     isValidStudentPhotoUrl(url) ||
-    isValidDemoImageUrl(url)
+    isValidDemoImageUrl(url) ||
+    isValidCourseImageUrl(url) ||
+    isValidAssignmentFileUrl(url)
   );
 }
 

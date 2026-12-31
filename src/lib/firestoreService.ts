@@ -127,7 +127,10 @@ export function subscribePublicCourses(
 
 export async function deleteCourseDoc(courseId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'courses', courseId));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'courses', courseId));
+    batch.delete(doc(db, 'courseImages', courseId));
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `courses/${courseId}`);
   }
@@ -713,7 +716,10 @@ export async function deleteBatchDoc(batchId: string): Promise<void> {
 
 export async function deleteAssignmentDoc(assignmentId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'assignments', assignmentId));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'assignments', assignmentId));
+    batch.delete(doc(db, 'assignmentFiles', assignmentId));
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `assignments/${assignmentId}`);
   }
