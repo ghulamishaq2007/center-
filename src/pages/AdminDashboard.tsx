@@ -411,25 +411,36 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   }, [allowedNav, section]);
 
+  const loadAdmissions = useCallback(async () => {
+    if (!user || (!canSeeStudents && !canAddStudents)) return;
+    try {
+      const admSnap = await getDocs(query(collection(db, 'admissions'), limit(300)));
+      setAdmissions(
+        admSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<AdmissionApplication, 'id'>) }))
+          .sort((a, b) => {
+            const ta =
+              a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
+                ? (a.createdAt as { toMillis: () => number }).toMillis()
+                : 0;
+            const tb =
+              b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
+                ? (b.createdAt as { toMillis: () => number }).toMillis()
+                : 0;
+            return tb - ta;
+          })
+      );
+    } catch (err) {
+      console.error('Admin admissions load error:', err);
+      showToast('Could not load admission requests. Check database permissions.');
+    }
+  }, [user, canSeeStudents, canAddStudents]);
+
   const loadAll = useCallback(async () => {
     if (!user) return;
     setLoading(true);
     try {
-      const [
-        cfg,
-        cSnap,
-        bSnap,
-        asgSnap,
-        stSnap,
-        aSnap,
-        subSnap,
-        feeSnap,
-        paySnap,
-        nSnap,
-        rSnap,
-        mSnap,
-        admSnap,
-      ] = await Promise.all([
+      const results = await Promise.allSettled([
         loadInstituteSettings(),
         getDocs(query(collection(db, 'courses'), limit(100))),
         getDocs(query(collection(db, 'batches'), limit(100))),
@@ -445,10 +456,31 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
         canSeeStudents || canAddStudents ? getDocs(query(collection(db, 'admissions'), limit(300))) : Promise.resolve(null),
       ]);
 
-      setSettings(cfg);
-      setCourses(cSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) })));
-      setBatches(bSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Batch, 'id'>) })));
-      setAssignments(asgSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Assignment, 'id'>) })));
+      const unwrap = <T,>(idx: number, label: string): T | null => {
+        const res = results[idx];
+        if (res.status === 'fulfilled') return res.value as T;
+        console.error(`Admin load error (${label}):`, res.reason);
+        return null;
+      };
+
+      const cfg = unwrap<Awaited<ReturnType<typeof loadInstituteSettings>>>(0, 'settings');
+      const cSnap = unwrap<Awaited<ReturnType<typeof getDocs>>>(1, 'courses');
+      const bSnap = unwrap<Awaited<ReturnType<typeof getDocs>>>(2, 'batches');
+      const asgSnap = unwrap<Awaited<ReturnType<typeof getDocs>>>(3, 'assignments');
+      const stSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(4, 'students');
+      const aSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(5, 'attendance');
+      const subSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(6, 'submissions');
+      const feeSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(7, 'feeRecords');
+      const paySnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(8, 'payments');
+      const nSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(9, 'notifications');
+      const rSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(10, 'passwordResetRequests');
+      const mSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(11, 'contactMessages');
+      const admSnap = unwrap<Awaited<ReturnType<typeof getDocs>> | null>(12, 'admissions');
+
+      if (cfg) setSettings(cfg);
+      if (cSnap) setCourses(cSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) })));
+      if (bSnap) setBatches(bSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Batch, 'id'>) })));
+      if (asgSnap) setAssignments(asgSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Assignment, 'id'>) })));
       setStudents(
         stSnap
           ? stSnap.docs
@@ -486,17 +518,27 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
               })
           : []
       );
+
+      if (results.some((r) => r.status === 'rejected')) {
+        showToast('Some data could not be loaded. Check database permissions.');
+      }
     } catch (err) {
       console.error('Admin load error:', err);
       showToast('Some data could not be loaded. Check database permissions.');
     } finally {
       setLoading(false);
     }
-  }, [user, canSeeStudents, canAddStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications]);
+  }, [user, canSeeStudents, canAddStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications, canEditStudents]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (section === 'admissions') {
+      void loadAdmissions();
+    }
+  }, [section, loadAdmissions]);
 
   useEffect(() => {
     if (!isOwner || !user) {

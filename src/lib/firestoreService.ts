@@ -418,14 +418,33 @@ export async function submitAdmissionApplication(input: {
     }
 
     if (isPermissionDenied) {
+      console.warn('Admission submission rejected by Firestore:', {
+        code,
+        courseId: input.course.id,
+        isDemo,
+        hasSignedInUser: Boolean(auth.currentUser),
+        photoMime: preparedPhoto.mimeType,
+        photoSize: preparedPhoto.size,
+        photoDataUrlLen: preparedPhoto.dataUrl.length,
+        age: dobCheck.age,
+      });
       // If an authorized admin is currently signed in, verify whether the doc genuinely exists
       // instead of misreporting a rules/validation error as a duplicate admission.
       if (auth.currentUser) {
         try {
           const existingSnap = await getDoc(doc(db, 'admissions', admissionId));
           if (!existingSnap.exists()) {
+            let orphanPhotoExists = false;
+            try {
+              const photoSnap = await getDoc(doc(db, 'admissionPhotos', admissionId));
+              orphanPhotoExists = photoSnap.exists();
+            } catch {
+              // Ignore secondary diagnostic read errors
+            }
             throw new Error(
-              'Firestore rejected this admission submission even though no matching admission request exists for this CNIC and course. Please check Firestore security rules and photo/field settings, then try again.'
+              orphanPhotoExists
+                ? 'An orphaned admission photo record exists without a matching admission request. Contact the Owner to clear it or redeploy Firestore rules, then retry.'
+                : 'Firestore rejected this admission submission even though no matching admission request exists for this CNIC and course. Please check Firestore security rules and photo/field settings, then try again.'
             );
           }
           const existingStatus = String(existingSnap.data()?.status || 'pending');
