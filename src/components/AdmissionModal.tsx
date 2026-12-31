@@ -19,6 +19,7 @@ import { Modal } from './Modal';
 import {
   ADMISSIONS_WHATSAPP_NUMBER,
   AdmissionDuplicateError,
+  AdmissionPermissionError,
   buildAdmissionWhatsAppMessage,
   buildAdmissionWhatsAppUrl,
   loadPublicInfo,
@@ -107,6 +108,7 @@ export function AdmissionModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [duplicateInquiryUrl, setDuplicateInquiryUrl] = useState('');
+  const [supportHelpUrl, setSupportHelpUrl] = useState('');
   const [copied, setCopied] = useState(false);
   const [savedResult, setSavedResult] = useState<{
     id: string;
@@ -180,6 +182,7 @@ export function AdmissionModal({
       }
       setError('');
       setDuplicateInquiryUrl('');
+      setSupportHelpUrl('');
       setCopied(false);
       setSavedResult(null);
       submitLockRef.current = false;
@@ -261,6 +264,7 @@ export function AdmissionModal({
     }
     setError('');
     setDuplicateInquiryUrl('');
+    setSupportHelpUrl('');
     setWhatsappTouched(true);
     setEmergencyTouched(true);
 
@@ -447,8 +451,14 @@ export function AdmissionModal({
       if (err instanceof AdmissionDuplicateError) {
         setError(err.message);
         setDuplicateInquiryUrl(err.whatsappUrl);
+        setSupportHelpUrl('');
+      } else if (err instanceof AdmissionPermissionError) {
+        setError(`${err.message} (Your registration was NOT saved and WhatsApp was not opened.)`);
+        setDuplicateInquiryUrl('');
+        setSupportHelpUrl(err.supportWhatsappUrl);
       } else {
         setDuplicateInquiryUrl('');
+        setSupportHelpUrl('');
         setError(
           err instanceof Error
             ? `${err.message} (Your registration was NOT saved and WhatsApp was not opened.)`
@@ -651,8 +661,9 @@ export function AdmissionModal({
                 value={cnic}
                 onChange={(e) => {
                   setCnic(formatCnic(e.target.value));
-                  if (duplicateInquiryUrl) {
+                  if (duplicateInquiryUrl || supportHelpUrl) {
                     setDuplicateInquiryUrl('');
+                    setSupportHelpUrl('');
                     setError('');
                   }
                 }}
@@ -852,8 +863,9 @@ export function AdmissionModal({
                   value={selectedCourseId}
                   onChange={(e) => {
                     setSelectedCourseId(e.target.value);
-                    if (duplicateInquiryUrl) {
+                    if (duplicateInquiryUrl || supportHelpUrl) {
                       setDuplicateInquiryUrl('');
+                      setSupportHelpUrl('');
                       setError('');
                     }
                   }}
@@ -1025,7 +1037,19 @@ export function AdmissionModal({
 
           {error && (
             <div className="p-3.5 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
-              <p>{error}</p>
+              <p className="break-words">{error}</p>
+              {supportHelpUrl && !duplicateInquiryUrl && (
+                <a
+                  href={supportHelpUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-white hover:bg-emerald-50 border border-emerald-300 rounded-lg transition-colors"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  Send Reference ID to Support on WhatsApp ({ADMISSIONS_WHATSAPP_NUMBER})
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
             </div>
           )}
 

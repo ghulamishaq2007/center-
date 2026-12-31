@@ -219,6 +219,38 @@ export class AdmissionDuplicateError extends Error {
   }
 }
 
+export class AdmissionPermissionError extends Error {
+  readonly code: string;
+  readonly admissionId: string;
+  readonly courseId: string;
+  readonly courseTitle: string;
+  readonly supportWhatsappUrl: string;
+  readonly signedIn: boolean;
+  readonly orphanPhotoDetected: boolean;
+
+  constructor(params: {
+    message: string;
+    code: string;
+    admissionId: string;
+    courseId: string;
+    courseTitle: string;
+    cnicFormatted: string;
+    signedIn: boolean;
+    orphanPhotoDetected?: boolean;
+  }) {
+    super(params.message);
+    this.name = 'AdmissionPermissionError';
+    this.code = params.code;
+    this.admissionId = params.admissionId;
+    this.courseId = params.courseId;
+    this.courseTitle = params.courseTitle;
+    this.signedIn = params.signedIn;
+    this.orphanPhotoDetected = Boolean(params.orphanPhotoDetected);
+    const helpText = `Assalam-o-Alaikum, my admission submission for "${params.courseTitle}" (CNIC ${params.cnicFormatted}, Reference ID: ${params.admissionId}) was rejected by the database with error "${params.code}". Please check this Reference ID in Firestore.`;
+    this.supportWhatsappUrl = `${ADMISSIONS_WHATSAPP_BASE_URL}?text=${encodeURIComponent(helpText)}`;
+  }
+}
+
 const VALID_FIRESTORE_ID_RE = /^[a-zA-Z0-9_\-]{1,128}$/;
 
 export async function submitAdmissionApplication(input: {
@@ -418,11 +450,13 @@ export async function submitAdmissionApplication(input: {
     }
 
     if (isPermissionDenied) {
+      const hasSignedInUser = Boolean(auth.currentUser);
       console.warn('Admission submission rejected by Firestore:', {
         code,
+        admissionId,
         courseId: input.course.id,
         isDemo,
-        hasSignedInUser: Boolean(auth.currentUser),
+        hasSignedInUser,
         photoMime: preparedPhoto.mimeType,
         photoSize: preparedPhoto.size,
         photoDataUrlLen: preparedPhoto.dataUrl.length,
@@ -432,7 +466,7 @@ export async function submitAdmissionApplication(input: {
       // If an authorized admin is currently signed in, verify whether the doc genuinely exists
       // instead of misreporting a rules/validation error as a duplicate admission.
       if (auth.currentUser) {
-        let verifiedNonDuplicateError: Error | null = null;
+        let verifiedNonDuplicateError: AdmissionPermissionError | null = null;
         try {
           const existingSnap = await getDoc(doc(db, 'admissions', admissionId));
           if (!existingSnap.exists()) {
@@ -443,11 +477,18 @@ export async function submitAdmissionApplication(input: {
             } catch {
               // Ignore secondary diagnostic read errors
             }
-            verifiedNonDuplicateError = new Error(
-              orphanPhotoExists
-                ? 'An orphaned admission photo record exists without a matching admission request. Contact the Owner to clear it or redeploy Firestore rules, then retry.'
-                : 'Firestore rejected this admission submission even though no matching admission request exists for this CNIC and course. Please check Firestore security rules and photo/field settings, then try again.'
-            );
+            verifiedNonDuplicateError = new AdmissionPermissionError({
+              code: code || 'permission-denied',
+              admissionId,
+              courseId: input.course.id,
+              courseTitle: liveCourse.title,
+              cnicFormatted,
+              signedIn: true,
+              orphanPhotoDetected: orphanPhotoExists,
+              message: orphanPhotoExists
+                ? `Database error (permission-denied): An orphaned photo document (admissionPhotos/${admissionId}) exists WITHOUT a matching admission record (admissions/${admissionId}). This is NOT a duplicate admission. Clear the orphaned photo or verify deployed Firestore rules, then retry.`
+                : `Database error (permission-denied): Firestore rejected creating admissions/${admissionId} even though NO matching admission or photo document exists. This is NOT a duplicate admission. Check Firestore rules and field diagnostics (photo MIME: ${preparedPhoto.mimeType}, payload: ${preparedPhoto.dataUrl.length} chars, age: ${dobCheck.age}), then retry.`,
+            });
           } else {
             const existingStatus = String(existingSnap.data()?.status || 'pending');
             const statusSuffix =
@@ -503,13 +544,15 @@ export async function submitAdmissionApplication(input: {
         }
       }
 
-      throw new AdmissionDuplicateError({
-        isDemo,
-        cnicFormatted,
+      // Do NOT falsely claim a duplicate when existence cannot be confirmed by an unauthenticated browser.
+      throw new AdmissionPermissionError({
+        code: code || 'permission-denied',
+        admissionId,
+        courseId: input.course.id,
         courseTitle: liveCourse.title,
-        message: isDemo
-          ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it — or if you have not applied before — please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
-          : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it — or if you have not applied before — please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`,
+        cnicFormatted,
+        signedIn: hasSignedInUser,
+        message: `Database error (${code || 'permission-denied'}): Firestore rejected this admission write for Reference ID ${admissionId}. Because public browsers cannot read private admission records to confirm existence, this is NOT confirmed as a duplicate admission — it may be caused by a Firestore security rule rejection, an orphaned photo document (admissionPhotos/${admissionId}), or an existing record (admissions/${admissionId}). Please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}) with Reference ID ${admissionId}, or ask the Owner to inspect it in Firebase Console / while signed into the portal.`,
       });
     }
 
