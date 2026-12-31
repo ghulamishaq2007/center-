@@ -40,6 +40,7 @@ import {
   doc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -411,30 +412,19 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     }
   }, [allowedNav, section]);
 
-  const loadAdmissions = useCallback(async () => {
-    if (!user || (!canSeeStudents && !canAddStudents)) return;
-    try {
-      const admSnap = await getDocs(query(collection(db, 'admissions'), limit(300)));
-      setAdmissions(
-        admSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<AdmissionApplication, 'id'>) }))
-          .sort((a, b) => {
-            const ta =
-              a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
-                ? (a.createdAt as { toMillis: () => number }).toMillis()
-                : 0;
-            const tb =
-              b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
-                ? (b.createdAt as { toMillis: () => number }).toMillis()
-                : 0;
-            return tb - ta;
-          })
-      );
-    } catch (err) {
-      console.error('Admin admissions load error:', err);
-      showToast('Could not load admission requests. Check database permissions.');
-    }
-  }, [user, canSeeStudents, canAddStudents]);
+  const sortAdmissions = useCallback((list: AdmissionApplication[]) => {
+    return list.sort((a, b) => {
+      const ta =
+        a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
+          ? (a.createdAt as { toMillis: () => number }).toMillis()
+          : 0;
+      const tb =
+        b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
+          ? (b.createdAt as { toMillis: () => number }).toMillis()
+          : 0;
+      return tb - ta;
+    });
+  }, []);
 
   const loadAll = useCallback(async () => {
     if (!user) return;
@@ -503,19 +493,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       setContactMessages(mSnap ? mSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ContactMessage, 'id'>) })) : []);
       setAdmissions(
         admSnap
-          ? admSnap.docs
-              .map((d) => ({ id: d.id, ...(d.data() as Omit<AdmissionApplication, 'id'>) }))
-              .sort((a, b) => {
-                const ta =
-                  a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
-                    ? (a.createdAt as { toMillis: () => number }).toMillis()
-                    : 0;
-                const tb =
-                  b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
-                    ? (b.createdAt as { toMillis: () => number }).toMillis()
-                    : 0;
-                return tb - ta;
-              })
+          ? sortAdmissions(
+              admSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdmissionApplication, 'id'>) }))
+            )
           : []
       );
 
@@ -528,17 +508,30 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     } finally {
       setLoading(false);
     }
-  }, [user, canSeeStudents, canAddStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications, canEditStudents]);
+  }, [user, canSeeStudents, canAddStudents, canSeeAttendance, canManageAssignments, canSeeFees, canSendNotifications, canEditStudents, sortAdmissions]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
   useEffect(() => {
-    if (section === 'admissions') {
-      void loadAdmissions();
-    }
-  }, [section, loadAdmissions]);
+    if (!user || (!canSeeStudents && !canAddStudents) || section !== 'admissions') return;
+    const unsub = onSnapshot(
+      query(collection(db, 'admissions'), limit(300)),
+      (admSnap) => {
+        setAdmissions(
+          sortAdmissions(
+            admSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdmissionApplication, 'id'>) }))
+          )
+        );
+      },
+      (err) => {
+        console.error('Admin admissions live sync error:', err);
+        showToast('Could not sync admission requests. Check database permissions.');
+      }
+    );
+    return () => unsub();
+  }, [user, canSeeStudents, canAddStudents, section, sortAdmissions]);
 
   useEffect(() => {
     if (!isOwner || !user) {

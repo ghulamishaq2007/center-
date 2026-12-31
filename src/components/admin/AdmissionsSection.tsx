@@ -32,7 +32,7 @@ import type {
   Course,
   PhotoVerificationStatus,
 } from '../../lib/types';
-import { formatPKR, isValidStudentPhotoUrl } from '../../lib/utils';
+import { cleanCnicDigits, formatPKR, isValidStudentPhotoUrl } from '../../lib/utils';
 import { formatDobDisplay, resolveDisplayAge } from '../../lib/validation';
 
 const STATUS_META: Record<AdmissionStatus, { label: string; className: string }> = {
@@ -121,20 +121,25 @@ export function AdmissionsSection({
   // Full-size photo preview modal state
   const [fullPhotoApp, setFullPhotoApp] = useState<AdmissionApplication | null>(null);
 
+  const courseScopedAdmissions = useMemo(
+    () => admissions.filter((a) => (a.registrationType || 'course') === 'course'),
+    [admissions]
+  );
+
   const counts = useMemo(() => {
     return {
-      total: admissions.filter((a) => a.status !== 'archived').length,
-      pending: admissions.filter((a) => a.status === 'pending').length,
-      approved: admissions.filter((a) => a.status === 'approved').length,
-      rejected: admissions.filter((a) => a.status === 'rejected').length,
-      archived: admissions.filter((a) => a.status === 'archived').length,
+      total: courseScopedAdmissions.filter((a) => a.status !== 'archived').length,
+      pending: courseScopedAdmissions.filter((a) => a.status === 'pending').length,
+      approved: courseScopedAdmissions.filter((a) => a.status === 'approved').length,
+      rejected: courseScopedAdmissions.filter((a) => a.status === 'rejected').length,
+      archived: courseScopedAdmissions.filter((a) => a.status === 'archived').length,
     };
-  }, [admissions]);
+  }, [courseScopedAdmissions]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return admissions.filter((a) => {
-      if ((a.registrationType || 'course') !== 'course') return false;
+    const qDigits = q.replace(/\D/g, '');
+    return courseScopedAdmissions.filter((a) => {
       if (courseFilter !== 'ALL' && a.courseId !== courseFilter) return false;
       if (statusFilter === 'ACTIVE' && a.status === 'archived') return false;
       if (statusFilter !== 'ALL' && statusFilter !== 'ACTIVE' && a.status !== statusFilter) return false;
@@ -143,16 +148,18 @@ export function AdmissionsSection({
         if (effPhoto !== photoFilter) return false;
       }
       if (!q) return true;
+      const cnicRaw = a.cnic || '';
+      const cnicNorm = cleanCnicDigits(a.cnicDigits || cnicRaw);
       return (
-        a.fullName.toLowerCase().includes(q) ||
-        a.fatherName.toLowerCase().includes(q) ||
-        a.cnic.includes(q) ||
-        a.cnicDigits.includes(q) ||
-        a.whatsappNumber.includes(q) ||
-        a.courseName.toLowerCase().includes(q)
+        (a.fullName || '').toLowerCase().includes(q) ||
+        (a.fatherName || '').toLowerCase().includes(q) ||
+        cnicRaw.includes(q) ||
+        (qDigits.length > 0 && cnicNorm.includes(qDigits)) ||
+        (a.whatsappNumber || '').includes(q) ||
+        (a.courseName || '').toLowerCase().includes(q)
       );
     });
-  }, [admissions, search, courseFilter, statusFilter, photoFilter]);
+  }, [courseScopedAdmissions, search, courseFilter, statusFilter, photoFilter]);
 
   const courseBatchesForDraft = useMemo(
     () => batches.filter((b) => b.courseId === draftCourseId),
@@ -340,20 +347,34 @@ export function AdmissionsSection({
     <div className="space-y-5 animate-fade-up">
       {/* Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-        {[
-          { label: 'Active Requests', value: counts.total, color: 'text-[#0B192C]' },
-          { label: 'Pending', value: counts.pending, color: 'text-amber-700' },
-          { label: 'Approved', value: counts.approved, color: 'text-emerald-700' },
-          { label: 'Rejected', value: counts.rejected, color: 'text-red-700' },
-          { label: 'Archived', value: counts.archived, color: 'text-slate-600' },
-        ].map((item) => (
-          <div key={item.label} className="bg-white border border-slate-200 rounded-xl p-4">
-            <p className="text-xs font-medium text-slate-500">{item.label}</p>
-            <p className={`mt-1 font-mono text-2xl font-bold tabular-nums ${item.color}`}>
-              {item.value}
-            </p>
-          </div>
-        ))}
+        {(
+          [
+            { label: 'Active Requests', value: counts.total, color: 'text-[#0B192C]', filter: 'ACTIVE' },
+            { label: 'Pending', value: counts.pending, color: 'text-amber-700', filter: 'pending' },
+            { label: 'Approved', value: counts.approved, color: 'text-emerald-700', filter: 'approved' },
+            { label: 'Rejected', value: counts.rejected, color: 'text-red-700', filter: 'rejected' },
+            { label: 'Archived', value: counts.archived, color: 'text-slate-600', filter: 'archived' },
+          ] as const
+        ).map((item) => {
+          const isActive = statusFilter === item.filter;
+          return (
+            <button
+              key={item.label}
+              type="button"
+              onClick={() => setStatusFilter(item.filter)}
+              className={`bg-white border rounded-xl p-4 text-left transition-colors ${
+                isActive
+                  ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
+                  : 'border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <p className="text-xs font-medium text-slate-500">{item.label}</p>
+              <p className={`mt-1 font-mono text-2xl font-bold tabular-nums ${item.color}`}>
+                {item.value}
+              </p>
+            </button>
+          );
+        })}
       </div>
 
       {/* Filters */}

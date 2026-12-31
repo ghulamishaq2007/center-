@@ -427,10 +427,12 @@ export async function submitAdmissionApplication(input: {
         photoSize: preparedPhoto.size,
         photoDataUrlLen: preparedPhoto.dataUrl.length,
         age: dobCheck.age,
+        hasEmergencyContact: emergencyContact.length > 0,
       });
       // If an authorized admin is currently signed in, verify whether the doc genuinely exists
       // instead of misreporting a rules/validation error as a duplicate admission.
       if (auth.currentUser) {
+        let verifiedNonDuplicateError: Error | null = null;
         try {
           const existingSnap = await getDoc(doc(db, 'admissions', admissionId));
           if (!existingSnap.exists()) {
@@ -441,35 +443,33 @@ export async function submitAdmissionApplication(input: {
             } catch {
               // Ignore secondary diagnostic read errors
             }
-            throw new Error(
+            verifiedNonDuplicateError = new Error(
               orphanPhotoExists
                 ? 'An orphaned admission photo record exists without a matching admission request. Contact the Owner to clear it or redeploy Firestore rules, then retry.'
                 : 'Firestore rejected this admission submission even though no matching admission request exists for this CNIC and course. Please check Firestore security rules and photo/field settings, then try again.'
             );
+          } else {
+            const existingStatus = String(existingSnap.data()?.status || 'pending');
+            const statusSuffix =
+              existingStatus === 'archived'
+                ? ' (currently archived in Admin Dashboard → Admissions)'
+                : ` (status: ${existingStatus})`;
+            throw new AdmissionDuplicateError({
+              isDemo,
+              cnicFormatted,
+              courseTitle: liveCourse.title,
+              existingStatus,
+              message: isDemo
+                ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted${statusSuffix}. If you need to update it, please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
+                : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted${statusSuffix}. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`,
+            });
           }
-          const existingStatus = String(existingSnap.data()?.status || 'pending');
-          const statusSuffix =
-            existingStatus === 'archived'
-              ? ' (currently archived in Admin Dashboard → Admissions)'
-              : ` (status: ${existingStatus})`;
-          throw new AdmissionDuplicateError({
-            isDemo,
-            cnicFormatted,
-            courseTitle: liveCourse.title,
-            existingStatus,
-            message: isDemo
-              ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted${statusSuffix}. If you need to update it, please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
-              : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted${statusSuffix}. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`,
-          });
         } catch (checkErr) {
           if (checkErr instanceof AdmissionDuplicateError) throw checkErr;
-          if (
-            checkErr instanceof Error &&
-            checkErr.message.startsWith('Firestore rejected this admission submission')
-          ) {
-            throw checkErr;
-          }
           // Non-admin signed-in user (e.g. student) cannot read admissions PII; continue diagnostics below
+        }
+        if (verifiedNonDuplicateError) {
+          throw verifiedNonDuplicateError;
         }
       }
 
