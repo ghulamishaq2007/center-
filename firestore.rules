@@ -1329,7 +1329,26 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
         && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
-      allow update: if false;
+      // Allow replacing an orphaned photo document ONLY when no parent admissions doc exists
+      // and a valid brand-new admission record is being created atomically in the same batch.
+      allow update: if isValidId(admissionId)
+        && isValidAdmissionPhoto(incoming())
+        && incoming().admissionId == admissionId
+        && (
+          (
+            admissionId == incoming().cnicDigits + '_' + incoming().courseId
+            && (
+              !('admissionsOpen' in get(/databases/$(database)/documents/courses/$(incoming().courseId)).data) ||
+              get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.admissionsOpen == true
+            )
+          ) ||
+          admissionId == incoming().cnicDigits + '_' + incoming().courseId + '_demo'
+        )
+        && !exists(/databases/$(database)/documents/admissions/$(admissionId))
+        && existsAfter(/databases/$(database)/documents/admissions/$(admissionId))
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
       allow delete: if isValidId(admissionId) && (
         isOwner() ||
         (

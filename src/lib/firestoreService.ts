@@ -13,7 +13,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from './firebase';
+import { OperationType, auth, db, handleFirestoreError } from './firebase';
 import type {
   AdmissionApplication,
   AdmissionStatus,
@@ -192,6 +192,35 @@ export function buildAdmissionWhatsAppUrl(app: {
   return `${ADMISSIONS_WHATSAPP_BASE_URL}?text=${encodeURIComponent(message)}`;
 }
 
+export class AdmissionDuplicateError extends Error {
+  readonly isDemo: boolean;
+  readonly cnicFormatted: string;
+  readonly courseTitle: string;
+  readonly whatsappUrl: string;
+  readonly existingStatus?: string;
+
+  constructor(params: {
+    message: string;
+    isDemo: boolean;
+    cnicFormatted: string;
+    courseTitle: string;
+    existingStatus?: string;
+  }) {
+    super(params.message);
+    this.name = 'AdmissionDuplicateError';
+    this.isDemo = params.isDemo;
+    this.cnicFormatted = params.cnicFormatted;
+    this.courseTitle = params.courseTitle;
+    this.existingStatus = params.existingStatus;
+    const inquiryText = params.isDemo
+      ? `Assalam-o-Alaikum, I tried to register for the Free Demo Class "${params.courseTitle}" with CNIC ${params.cnicFormatted}, and the portal showed an existing registration. Please help me check or update it.`
+      : `Assalam-o-Alaikum, I tried to submit an admission request for "${params.courseTitle}" with CNIC ${params.cnicFormatted}, and the portal showed an existing request. Please help me check or update it.`;
+    this.whatsappUrl = `${ADMISSIONS_WHATSAPP_BASE_URL}?text=${encodeURIComponent(inquiryText)}`;
+  }
+}
+
+const VALID_FIRESTORE_ID_RE = /^[a-zA-Z0-9_\-]{1,128}$/;
+
 export async function submitAdmissionApplication(input: {
   registrationType?: RegistrationType;
   fullName: string;
@@ -284,9 +313,29 @@ export async function submitAdmissionApplication(input: {
   }
 
   const cnicFormatted = formatCnic(cnicDigits);
+  if (!VALID_FIRESTORE_ID_RE.test(input.course.id)) {
+    throw new Error('Invalid course identifier. Please refresh the page and select the course again.');
+  }
   const admissionId = isDemo
     ? `${cnicDigits}_${input.course.id}_demo`
     : `${cnicDigits}_${input.course.id}`;
+  if (!VALID_FIRESTORE_ID_RE.test(admissionId)) {
+    throw new Error('Could not build a valid admission reference ID. Please check your CNIC and course selection.');
+  }
+  if (
+    preparedPhoto.size <= 0 ||
+    preparedPhoto.size > 5 * 1024 * 1024 ||
+    preparedPhoto.dataUrl.length < 32 ||
+    preparedPhoto.dataUrl.length > 900_000 ||
+    !(
+      preparedPhoto.dataUrl.startsWith('data:image/jpeg;base64,') ||
+      preparedPhoto.dataUrl.startsWith('data:image/png;base64,')
+    )
+  ) {
+    throw new Error(
+      'Student photograph payload is invalid or exceeds the allowed database size. Please upload a smaller JPG or PNG photo.'
+    );
+  }
   const photoUrl = `${ADMISSION_PHOTO_SCHEME}${admissionId}`;
   const photoStatus: PhotoVerificationStatus =
     backendVerdict.status === 'flagged' || input.photoCheck.status === 'flagged'
@@ -354,18 +403,97 @@ export async function submitAdmissionApplication(input: {
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     const msg = err instanceof Error ? err.message : '';
-    if (
-      code === 'permission-denied' ||
-      code === 'already-exists' ||
-      msg.includes('permission-denied') ||
-      msg.includes('already-exists')
-    ) {
-      throw new Error(
-        isDemo
+    const isAlreadyExists = code === 'already-exists' || msg.includes('already-exists');
+    const isPermissionDenied = code === 'permission-denied' || msg.includes('permission-denied');
+
+    if (isAlreadyExists) {
+      throw new AdmissionDuplicateError({
+        isDemo,
+        cnicFormatted,
+        courseTitle: liveCourse.title,
+        message: isDemo
           ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
-          : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
-      );
+          : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`,
+      });
     }
+
+    if (isPermissionDenied) {
+      // If an authorized admin is currently signed in, verify whether the doc genuinely exists
+      // instead of misreporting a rules/validation error as a duplicate admission.
+      if (auth.currentUser) {
+        try {
+          const existingSnap = await getDoc(doc(db, 'admissions', admissionId));
+          if (!existingSnap.exists()) {
+            throw new Error(
+              'Firestore rejected this admission submission even though no matching admission request exists for this CNIC and course. Please check Firestore security rules and photo/field settings, then try again.'
+            );
+          }
+          const existingStatus = String(existingSnap.data()?.status || 'pending');
+          const statusSuffix =
+            existingStatus === 'archived'
+              ? ' (currently archived in Admin Dashboard → Admissions)'
+              : ` (status: ${existingStatus})`;
+          throw new AdmissionDuplicateError({
+            isDemo,
+            cnicFormatted,
+            courseTitle: liveCourse.title,
+            existingStatus,
+            message: isDemo
+              ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted${statusSuffix}. If you need to update it, please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
+              : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted${statusSuffix}. If you need to update it, please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`,
+          });
+        } catch (checkErr) {
+          if (checkErr instanceof AdmissionDuplicateError) throw checkErr;
+          if (
+            checkErr instanceof Error &&
+            checkErr.message.startsWith('Firestore rejected this admission submission')
+          ) {
+            throw checkErr;
+          }
+          // Non-admin signed-in user (e.g. student) cannot read admissions PII; continue diagnostics below
+        }
+      }
+
+      // Re-verify live course & age eligibility in case they changed right before commit
+      try {
+        const latestCourseSnap = await getDoc(courseRef);
+        if (!latestCourseSnap.exists()) {
+          throw new Error('This course is no longer available. Please refresh the page.');
+        }
+        const latestCourse = latestCourseSnap.data() as Omit<Course, 'id'>;
+        if (latestCourse.status !== 'active') {
+          throw new Error('This course is no longer active for admissions.');
+        }
+        if (!isDemo && latestCourse.admissionsOpen === false) {
+          throw new Error('Admissions for this course were just closed.');
+        }
+        const latestInfo = await loadPublicInfo();
+        const latestBounds = normalizeAgeBounds(latestInfo?.minAge, latestInfo?.maxAge);
+        const latestAgeCheck = validateDobAndAge(dateOfBirth, latestBounds.minAge, latestBounds.maxAge);
+        if (latestAgeCheck.error) {
+          throw new Error(latestAgeCheck.error);
+        }
+      } catch (diagErr) {
+        if (
+          diagErr instanceof Error &&
+          (diagErr.message.includes('course is no longer') ||
+            diagErr.message.includes('Admissions for this course') ||
+            diagErr.message.includes('Not eligible:'))
+        ) {
+          throw diagErr;
+        }
+      }
+
+      throw new AdmissionDuplicateError({
+        isDemo,
+        cnicFormatted,
+        courseTitle: liveCourse.title,
+        message: isDemo
+          ? `A Demo Class registration with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it — or if you have not applied before — please contact us on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`
+          : `An admission request with CNIC ${cnicFormatted} for "${liveCourse.title}" has already been submitted. If you need to update it — or if you have not applied before — please contact admissions on WhatsApp (${ADMISSIONS_WHATSAPP_NUMBER}).`,
+      });
+    }
+
     handleFirestoreError(err, OperationType.CREATE, `admissions/${admissionId}`);
   }
 
@@ -503,12 +631,11 @@ export async function updateAdmissionDetails(params: {
 
 export async function deleteAdmissionDoc(admissionId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'admissions', admissionId));
-    try {
-      await deleteDoc(doc(db, 'admissionPhotos', admissionId));
-    } catch {
-      // Older admission applications may not have an associated photo document
-    }
+    // Delete both parent admission and paired photo atomically so no orphaned photo doc can block re-submission
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'admissions', admissionId));
+    batch.delete(doc(db, 'admissionPhotos', admissionId));
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `admissions/${admissionId}`);
   }
