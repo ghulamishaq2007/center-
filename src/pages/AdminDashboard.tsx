@@ -498,22 +498,26 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
     void loadAll();
   }, [loadAll]);
 
-  const loadVaultStatus = useCallback(async () => {
+  useEffect(() => {
     if (!isOwner || !user) {
       setVaultConfigured(false);
       setVaultStudentIds([]);
       setVaultUnavailableReason(undefined);
       return;
     }
-    const status = await fetchPasswordResetBackendStatus(user);
-    setVaultConfigured(status.configured);
-    setVaultStudentIds([]);
-    setVaultUnavailableReason(status.unavailableReason);
-  }, [isOwner, user]);
+    if (section !== 'all-registered-students') return;
 
-  useEffect(() => {
-    void loadVaultStatus();
-  }, [loadVaultStatus]);
+    let cancelled = false;
+    void fetchPasswordResetBackendStatus(user).then((status) => {
+      if (cancelled) return;
+      setVaultConfigured(status.configured);
+      setVaultStudentIds([]);
+      setVaultUnavailableReason(status.unavailableReason);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOwner, user, section]);
 
   // Sync attendance draft when date or records change
   useEffect(() => {

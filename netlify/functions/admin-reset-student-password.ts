@@ -75,38 +75,196 @@ function getEnvRuntimeAvailability(): { hasNetlifyEnv: boolean; hasProcessEnv: b
   return { hasNetlifyEnv, hasProcessEnv };
 }
 
-function cleanEnvValue(value: string | undefined): string {
-  const trimmed = (value || '').trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
+function stripOuterWrappers(value: string): string {
+  let result = value.replace(/^\uFEFF/, '').trim();
+  for (let i = 0; i < 4; i++) {
+    const before = result;
+    // Strip trailing comma or semicolon copied from JSON or .env files
+    if (result.endsWith(',') || result.endsWith(';')) {
+      result = result.slice(0, -1).trim();
+    }
+    // Strip escaped surrounding quotes (e.g. \"-----BEGIN PRIVATE KEY-----\n...\")
+    if (result.startsWith('\\"') && result.endsWith('\\"') && result.length >= 4) {
+      result = result.slice(2, -2).trim();
+    } else if (
+      result.length >= 2 &&
+      ((result.startsWith('"') && result.endsWith('"')) ||
+        (result.startsWith("'") && result.endsWith("'")) ||
+        (result.startsWith('`') && result.endsWith('`')))
+    ) {
+      result = result.slice(1, -1).trim();
+    }
+    if (result === before) break;
   }
-  return trimmed;
+  return result;
+}
+
+function cleanEnvValue(value: string | undefined): string {
+  return stripOuterWrappers(value || '');
+}
+
+function unescapeNewlines(value: string): string {
+  let out = value;
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(/\\\\r\\\\n/g, '\n')
+      .replace(/\\\\n/g, '\n')
+      .replace(/\\\\r/g, '\n')
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\n');
+    if (next === out) break;
+    out = next;
+  }
+  return out.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function extractPrivateKeyFromJsonLike(value: string): { extracted: string; foundField: boolean } {
+  const trimmed = value.trim();
+  // Full JSON object (service account file pasted into FIREBASE_PRIVATE_KEY)
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { private_key?: unknown };
+      if (typeof parsed.private_key === 'string') {
+        return { extracted: parsed.private_key, foundField: true };
+      }
+      return { extracted: trimmed, foundField: false };
+    } catch {
+      // Fall through to regex extraction for malformed/multiline JSON snippets
+    }
+  }
+  // JSON property line (e.g. "private_key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n",)
+  const doubleQuoted = trimmed.match(/"private_key"\s*:\s*"((?:[^"\\]|\\.|[\r\n])*)"/i);
+  if (doubleQuoted && doubleQuoted[1]) {
+    return { extracted: doubleQuoted[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\'), foundField: true };
+  }
+  const singleQuoted = trimmed.match(/'?private_key'?\s*:\s*'((?:[^'\\]|\\.|[\r\n])*)'/i);
+  if (singleQuoted && singleQuoted[1]) {
+    return { extracted: singleQuoted[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\'), foundField: true };
+  }
+  return { extracted: trimmed, foundField: false };
+}
+
+function tryDecodeBase64Pem(value: string): string | null {
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(value)) return null;
+  const compact = value.replace(/\s+/g, '');
+  if (compact.length < 200 || !/^[A-Za-z0-9+/=]+$/.test(compact)) return null;
+  try {
+    const decoded = Buffer.from(compact, 'base64').toString('utf8');
+    if (
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(decoded) &&
+      /-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(decoded)
+    ) {
+      return decoded;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function canonicalizePemBlock(value: string): string {
+  const match = value.match(/(-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----)([\s\S]*?)(-----END \2-----)/);
+  if (!match) return value.trim();
+  const header = match[1];
+  const rawBody = match[3];
+  const footer = match[4];
+  const compactBody = rawBody.replace(/\s+/g, '');
+  // Preserve unmodified if body contains unexpected non-base64 characters so validation reports pem_parse_failed
+  if (!compactBody || !/^[A-Za-z0-9+/=]+$/.test(compactBody)) {
+    return `${header}\n${rawBody.trim()}\n${footer}`;
+  }
+  const lines = compactBody.match(/.{1,64}/g) || [compactBody];
+  return `${header}\n${lines.join('\n')}\n${footer}`;
+}
+
+function normalizePrivateKeyWithMeta(raw: string | undefined): {
+  key: string;
+  wasBase64Decoded: boolean;
+  foundPrivateKeyField: boolean;
+} {
+  let value = stripOuterWrappers(raw || '');
+  let foundPrivateKeyField = false;
+  let wasBase64Decoded = false;
+
+  if (!value) {
+    return { key: '', wasBase64Decoded, foundPrivateKeyField };
+  }
+
+  // Handle full service account JSON or "private_key": "..." snippet
+  const jsonExtract = extractPrivateKeyFromJsonLike(value);
+  if (jsonExtract.foundField) {
+    value = stripOuterWrappers(jsonExtract.extracted);
+    foundPrivateKeyField = true;
+  }
+
+  // Unescape any literal \n / \\n / \r\n sequences while preserving real multiline PEMs
+  value = unescapeNewlines(value);
+  value = stripOuterWrappers(value);
+
+  // Support single-line base64-encoded PEM if user encoded the entire .pem file
+  const decodedPem = tryDecodeBase64Pem(value);
+  if (decodedPem) {
+    value = unescapeNewlines(decodedPem);
+    wasBase64Decoded = true;
+  }
+
+  // Preserve full BEGIN/END PEM structure and re-wrap whitespace-flattened bodies to 64-char lines
+  value = canonicalizePemBlock(value);
+
+  return { key: value, wasBase64Decoded, foundPrivateKeyField };
 }
 
 function normalizePrivateKey(raw: string | undefined): string {
-  let value = cleanEnvValue(raw);
-  // Handle JSON-stringified service account key mistakenly pasted into FIREBASE_PRIVATE_KEY
-  if (value.startsWith('{') && value.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(value) as { private_key?: unknown };
-      if (typeof parsed.private_key === 'string') {
-        value = parsed.private_key.trim();
-      }
-    } catch {
-      // Fall through to normal PEM handling
-    }
+  return normalizePrivateKeyWithMeta(raw).key;
+}
+
+type PrivateKeyIssue =
+  | 'empty'
+  | 'placeholder_value'
+  | 'looks_like_private_key_id'
+  | 'looks_like_public_certificate'
+  | 'looks_like_json_missing_private_key'
+  | 'missing_end_footer'
+  | 'missing_begin_header'
+  | 'missing_pem_headers'
+  | 'pem_parse_failed';
+
+interface PrivateKeyDiagnostics {
+  rawLengthCategory: 'empty' | 'short_under_100' | 'medium_100_to_800' | 'pem_range_800_to_4000' | 'large_over_4000';
+  hasEscapedNewlines: boolean;
+  hasActualNewlines: boolean;
+  isQuoted: boolean;
+  hasTrailingComma: boolean;
+  looksLikeJsonObject: boolean;
+  hasPrivateKeyJsonField: boolean;
+  wasBase64Decoded: boolean;
+  headerType: 'pkcs8' | 'rsa' | 'certificate' | 'none';
+}
+
+function getPrivateKeyIssueMessage(issue?: PrivateKeyIssue): string {
+  switch (issue) {
+    case 'empty':
+      return 'FIREBASE_PRIVATE_KEY is empty or missing in Netlify Environment Variables.';
+    case 'placeholder_value':
+      return 'FIREBASE_PRIVATE_KEY still contains a placeholder value. Replace it with the real private_key from your Firebase service account JSON.';
+    case 'looks_like_private_key_id':
+      return 'FIREBASE_PRIVATE_KEY looks like a short key ID (such as private_key_id) instead of the full PEM private_key starting with -----BEGIN PRIVATE KEY-----.';
+    case 'looks_like_public_certificate':
+      return 'FIREBASE_PRIVATE_KEY contains a public CERTIFICATE instead of a PRIVATE KEY. Use the private_key field from your Firebase service account JSON.';
+    case 'looks_like_json_missing_private_key':
+      return 'FIREBASE_PRIVATE_KEY contains JSON that does not include a valid private_key field. Paste the exact private_key value from your Firebase service account JSON.';
+    case 'missing_end_footer':
+      return 'FIREBASE_PRIVATE_KEY contains the BEGIN PRIVATE KEY header but is missing the END PRIVATE KEY footer (the value appears truncated).';
+    case 'missing_begin_header':
+      return 'FIREBASE_PRIVATE_KEY contains the END PRIVATE KEY footer but is missing the BEGIN PRIVATE KEY header (the value appears truncated).';
+    case 'missing_pem_headers':
+      return 'FIREBASE_PRIVATE_KEY is missing the required -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY----- lines. Paste the complete private_key value from your Firebase service account JSON.';
+    case 'pem_parse_failed':
+      return 'FIREBASE_PRIVATE_KEY has BEGIN/END headers, but the key body could not be parsed as a valid PEM private key. Re-copy the exact private_key value from the Firebase service account JSON.';
+    default:
+      return 'FIREBASE_PRIVATE_KEY could not be parsed as a valid PEM private key. Paste the complete private_key value (including BEGIN/END lines) in Netlify Environment Variables and redeploy.';
   }
-  return value
-    .replace(/\\\\r\\\\n/g, '\n')
-    .replace(/\\\\n/g, '\n')
-    .replace(/\\r\\n/g, '\n')
-    .replace(/\\n/g, '\n')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .trim();
 }
 
 function inspectPrivateKeyFormat(raw: string | undefined): {
@@ -114,9 +272,50 @@ function inspectPrivateKeyFormat(raw: string | undefined): {
   hasBeginHeader: boolean;
   hasEndFooter: boolean;
   validPem: boolean;
-  reason?: string;
+  reason?: PrivateKeyIssue;
+  diagnostics: PrivateKeyDiagnostics;
 } {
-  const normalized = normalizePrivateKey(raw);
+  const rawStr = typeof raw === 'string' ? raw : '';
+  const trimmedRaw = rawStr.replace(/^\uFEFF/, '').trim();
+  const { key: normalized, wasBase64Decoded, foundPrivateKeyField } =
+    normalizePrivateKeyWithMeta(rawStr);
+
+  const rawLength = trimmedRaw.length;
+  const rawLengthCategory: PrivateKeyDiagnostics['rawLengthCategory'] =
+    rawLength === 0
+      ? 'empty'
+      : rawLength < 100
+      ? 'short_under_100'
+      : rawLength < 800
+      ? 'medium_100_to_800'
+      : rawLength <= 4000
+      ? 'pem_range_800_to_4000'
+      : 'large_over_4000';
+
+  const looksLikeJsonObject = trimmedRaw.startsWith('{') || trimmedRaw.endsWith('}');
+  const hasPrivateKeyJsonField = foundPrivateKeyField || /"private_key"\s*:/i.test(trimmedRaw);
+  const headerType: PrivateKeyDiagnostics['headerType'] = /-----BEGIN CERTIFICATE-----/.test(normalized)
+    ? 'certificate'
+    : /-----BEGIN RSA PRIVATE KEY-----/.test(normalized)
+    ? 'rsa'
+    : /-----BEGIN PRIVATE KEY-----/.test(normalized)
+    ? 'pkcs8'
+    : 'none';
+
+  const diagnostics: PrivateKeyDiagnostics = {
+    rawLengthCategory,
+    hasEscapedNewlines: /\\n|\\r/.test(trimmedRaw),
+    hasActualNewlines: /\r|\n/.test(trimmedRaw),
+    isQuoted:
+      (trimmedRaw.startsWith('"') && (trimmedRaw.endsWith('"') || trimmedRaw.endsWith('",'))) ||
+      (trimmedRaw.startsWith("'") && (trimmedRaw.endsWith("'") || trimmedRaw.endsWith("',"))),
+    hasTrailingComma: trimmedRaw.endsWith(','),
+    looksLikeJsonObject,
+    hasPrivateKeyJsonField,
+    wasBase64Decoded,
+    headerType,
+  };
+
   if (!normalized) {
     return {
       present: false,
@@ -124,22 +323,87 @@ function inspectPrivateKeyFormat(raw: string | undefined): {
       hasEndFooter: false,
       validPem: false,
       reason: 'empty',
+      diagnostics,
     };
   }
-  const hasBeginHeader = /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(normalized);
-  const hasEndFooter = /-----END [A-Z ]*PRIVATE KEY-----/.test(normalized);
-  if (!hasBeginHeader || !hasEndFooter) {
+
+  const hasBeginHeader = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(normalized);
+  const hasEndFooter = /-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(normalized);
+
+  if (headerType === 'certificate' && !hasBeginHeader) {
+    return {
+      present: true,
+      hasBeginHeader,
+      hasEndFooter,
+      validPem: false,
+      reason: 'looks_like_public_certificate',
+      diagnostics,
+    };
+  }
+  if (/^(MY_|YOUR_|REPLACE_|PASTE_|EXAMPLE|PLACEHOLDER|<)/i.test(normalized) || normalized === '...') {
+    return {
+      present: true,
+      hasBeginHeader,
+      hasEndFooter,
+      validPem: false,
+      reason: 'placeholder_value',
+      diagnostics,
+    };
+  }
+  if (!hasBeginHeader && !hasEndFooter) {
+    if (looksLikeJsonObject && !foundPrivateKeyField) {
+      return {
+        present: true,
+        hasBeginHeader,
+        hasEndFooter,
+        validPem: false,
+        reason: 'looks_like_json_missing_private_key',
+        diagnostics,
+      };
+    }
+    if (/^[a-f0-9]{32,64}$/i.test(normalized)) {
+      return {
+        present: true,
+        hasBeginHeader,
+        hasEndFooter,
+        validPem: false,
+        reason: 'looks_like_private_key_id',
+        diagnostics,
+      };
+    }
     return {
       present: true,
       hasBeginHeader,
       hasEndFooter,
       validPem: false,
       reason: 'missing_pem_headers',
+      diagnostics,
     };
   }
+  if (hasBeginHeader && !hasEndFooter) {
+    return {
+      present: true,
+      hasBeginHeader,
+      hasEndFooter,
+      validPem: false,
+      reason: 'missing_end_footer',
+      diagnostics,
+    };
+  }
+  if (!hasBeginHeader && hasEndFooter) {
+    return {
+      present: true,
+      hasBeginHeader,
+      hasEndFooter,
+      validPem: false,
+      reason: 'missing_begin_header',
+      diagnostics,
+    };
+  }
+
   try {
     crypto.createPrivateKey({ key: normalized, format: 'pem' });
-    return { present: true, hasBeginHeader, hasEndFooter, validPem: true };
+    return { present: true, hasBeginHeader, hasEndFooter, validPem: true, diagnostics };
   } catch {
     return {
       present: true,
@@ -147,6 +411,7 @@ function inspectPrivateKeyFormat(raw: string | undefined): {
       hasEndFooter,
       validPem: false,
       reason: 'pem_parse_failed',
+      diagnostics,
     };
   }
 }
@@ -376,12 +641,18 @@ async function getGoogleAccessToken(cfg: {
     return cachedAccessToken.token;
   }
 
-  const keyCheck = inspectPrivateKeyFormat(cfg.privateKey);
+  const keyCheck = inspectPrivateKeyFormat(getServerEnv('FIREBASE_PRIVATE_KEY'));
   if (!keyCheck.validPem) {
+    console.error('FIREBASE_PRIVATE_KEY validation failed:', {
+      issue: keyCheck.reason || 'unknown',
+      hasBeginHeader: keyCheck.hasBeginHeader,
+      hasEndFooter: keyCheck.hasEndFooter,
+      ...keyCheck.diagnostics,
+    });
     throw new AdminApiError(
       503,
       'INVALID_PRIVATE_KEY',
-      'FIREBASE_PRIVATE_KEY could not be parsed as a valid PEM private key. Paste the exact private_key value (including BEGIN/END lines and \\n breaks) in Netlify Environment Variables, then redeploy.'
+      getPrivateKeyIssueMessage(keyCheck.reason)
     );
   }
 
@@ -389,10 +660,14 @@ async function getGoogleAccessToken(cfg: {
   try {
     privateKeyObj = crypto.createPrivateKey({ key: cfg.privateKey, format: 'pem' });
   } catch {
+    console.error('FIREBASE_PRIVATE_KEY parse failed:', {
+      issue: 'pem_parse_failed',
+      ...keyCheck.diagnostics,
+    });
     throw new AdminApiError(
       503,
       'INVALID_PRIVATE_KEY',
-      'FIREBASE_PRIVATE_KEY could not be parsed as a valid PEM private key. Check Netlify Environment Variables formatting and redeploy.'
+      getPrivateKeyIssueMessage('pem_parse_failed')
     );
   }
 
@@ -778,6 +1053,7 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
         missing,
         privateKeyFormatOk: keyCheck.validPem,
         privateKeyIssue: keyCheck.reason || null,
+        privateKeyDiagnostics: keyCheck.diagnostics,
         netlifyContext: getServerEnv('CONTEXT') || 'unknown',
         ...getEnvRuntimeAvailability(),
       });
@@ -796,12 +1072,13 @@ async function handleRequest(req: Request, _context: Context): Promise<Response>
       missingEnv: missing,
       privateKeyFormatOk: keyCheck.validPem,
       ...(keyCheck.reason ? { privateKeyIssue: keyCheck.reason } : {}),
+      ...(!keyCheck.validPem ? { privateKeyDiagnostics: keyCheck.diagnostics } : {}),
       message:
         status === 'ready'
           ? 'Function is running and required Firebase Admin environment variables are valid.'
           : status === 'missing_env'
           ? `Function is running, but missing Netlify server environment variable(s): ${missing.join(', ')}.`
-          : 'Function is running, but FIREBASE_PRIVATE_KEY could not be parsed as a valid PEM private key.',
+          : getPrivateKeyIssueMessage(keyCheck.reason),
       timestamp: new Date().toISOString(),
     });
   }

@@ -33,19 +33,92 @@ try {
 const ADMIN_APP_NAME = 'leh-express-admin';
 
 function cleanServerEnv(value: string | undefined): string {
-  const trimmed = (value || '').trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
+  let result = (value || '').replace(/^\uFEFF/, '').trim();
+  for (let i = 0; i < 4; i++) {
+    const before = result;
+    if (result.endsWith(',') || result.endsWith(';')) {
+      result = result.slice(0, -1).trim();
+    }
+    if (result.startsWith('\\"') && result.endsWith('\\"') && result.length >= 4) {
+      result = result.slice(2, -2).trim();
+    } else if (
+      result.length >= 2 &&
+      ((result.startsWith('"') && result.endsWith('"')) ||
+        (result.startsWith("'") && result.endsWith("'")) ||
+        (result.startsWith('`') && result.endsWith('`')))
+    ) {
+      result = result.slice(1, -1).trim();
+    }
+    if (result === before) break;
   }
-  return trimmed;
+  return result;
+}
+
+function normalizeServerPrivateKey(raw: string | undefined): string {
+  let value = cleanServerEnv(raw);
+  if (!value) return '';
+
+  // Support full service-account JSON or "private_key": "..." snippet
+  if (value.startsWith('{') && value.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(value) as { private_key?: unknown };
+      if (typeof parsed.private_key === 'string') {
+        value = cleanServerEnv(parsed.private_key);
+      }
+    } catch {
+      // Fall through to regex extraction
+    }
+  } else {
+    const dq = value.match(/"private_key"\s*:\s*"((?:[^"\\]|\\.|[\r\n])*)"/i);
+    if (dq && dq[1]) {
+      value = cleanServerEnv(dq[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\'));
+    }
+  }
+
+  for (let i = 0; i < 3; i++) {
+    const next = value
+      .replace(/\\\\r\\\\n/g, '\n')
+      .replace(/\\\\n/g, '\n')
+      .replace(/\\\\r/g, '\n')
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\n');
+    if (next === value) break;
+    value = next;
+  }
+  value = cleanServerEnv(value.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
+
+  if (!/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(value)) {
+    const compact = value.replace(/\s+/g, '');
+    if (compact.length >= 200 && /^[A-Za-z0-9+/=]+$/.test(compact)) {
+      try {
+        const decoded = Buffer.from(compact, 'base64').toString('utf8');
+        if (
+          /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(decoded) &&
+          /-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(decoded)
+        ) {
+          value = decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        }
+      } catch {
+        // Leave value untouched so error handler reports invalid PEM
+      }
+    }
+  }
+
+  const pemMatch = value.match(/(-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----)([\s\S]*?)(-----END \2-----)/);
+  if (pemMatch) {
+    const compactBody = pemMatch[3].replace(/\s+/g, '');
+    if (compactBody && /^[A-Za-z0-9+/=]+$/.test(compactBody)) {
+      const lines = compactBody.match(/.{1,64}/g) || [compactBody];
+      return `${pemMatch[1]}\n${lines.join('\n')}\n${pemMatch[4]}`;
+    }
+  }
+  return value.trim();
 }
 
 function getFirebaseAdminMode(): 'service_account' | 'adc' {
   const email = cleanServerEnv(process.env.FIREBASE_CLIENT_EMAIL);
-  const key = cleanServerEnv(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n');
+  const key = normalizeServerPrivateKey(process.env.FIREBASE_PRIVATE_KEY);
   if (FIREBASE_PROJECT_ID && email && key) {
     return 'service_account';
   }
@@ -57,7 +130,7 @@ function getFirebaseAdminApp(): AdminApp {
   if (existing) return existing;
 
   const clientEmail = cleanServerEnv(process.env.FIREBASE_CLIENT_EMAIL);
-  const privateKey = cleanServerEnv(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n');
+  const privateKey = normalizeServerPrivateKey(process.env.FIREBASE_PRIVATE_KEY);
 
   if (FIREBASE_PROJECT_ID && clientEmail && privateKey) {
     return initializeAdminApp(

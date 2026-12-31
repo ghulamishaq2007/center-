@@ -20,9 +20,12 @@ function isNetlifyHost(hostname: string): boolean {
 }
 
 function resolveVaultEndpoint(path: string): string {
-  // Always use same-origin relative paths on Netlify (production, branch deploys, deploy previews)
+  // Always use same-origin relative paths on Netlify and AI Studio preview hosts
   // so a stray VITE_API_BASE_URL can never redirect requests cross-origin.
-  if (typeof window !== 'undefined' && isNetlifyHost(window.location.hostname)) {
+  if (
+    typeof window !== 'undefined' &&
+    (isNetlifyHost(window.location.hostname) || isAiStudioPreviewHost(window.location.hostname))
+  ) {
     return path;
   }
 
