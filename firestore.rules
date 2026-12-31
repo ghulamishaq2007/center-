@@ -1239,6 +1239,8 @@ service cloud.firestore {
       allow get, list: if hasPerm('viewStudents') || hasPerm('addStudents');
       allow create: if isValidId(admissionId)
         && isValidAdmission(incoming())
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
         && (
           (
             (!('registrationType' in incoming()) || incoming().registrationType == 'course')
@@ -1269,14 +1271,11 @@ service cloud.firestore {
         && (!('convertedStudentId' in incoming()) || incoming().convertedStudentId == '')
         && (!('adminNote' in incoming()) || incoming().adminNote == '')
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
-        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
+        && incoming().updatedAt == request.time;
       allow update: if isValidId(admissionId)
         && (hasPerm('addStudents') || hasPerm('editStudents'))
         && isValidAdmission(incoming())
         && incoming().cnicDigits == existing().cnicDigits
-        && incoming().courseId == existing().courseId
         && (
           (!('registrationType' in existing()) && !('registrationType' in incoming())) ||
           (('registrationType' in existing()) && ('registrationType' in incoming()) && incoming().registrationType == existing().registrationType)
@@ -1285,6 +1284,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'fullName', 'fatherName', 'whatsappNumber', 'education', 'address', 'emergencyContact',
+          'courseId', 'courseName', 'courseFee', 'batchId', 'batchName', 'classDays', 'classTiming',
           'status', 'adminNote', 'convertedStudentId',
           'photoStatus', 'photoVerificationNote', 'photoReuploadRequested', 'photoReviewedBy', 'photoReviewedAt',
           'updatedAt'
@@ -1314,6 +1314,8 @@ service cloud.firestore {
       allow create: if isValidId(admissionId)
         && isValidAdmissionPhoto(incoming())
         && incoming().admissionId == admissionId
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
         && (
           (
             admissionId == incoming().cnicDigits + '_' + incoming().courseId
@@ -1326,14 +1328,14 @@ service cloud.firestore {
         )
         && !exists(/databases/$(database)/documents/admissionPhotos/$(admissionId))
         && existsAfter(/databases/$(database)/documents/admissions/$(admissionId))
-        && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
-        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
+        && incoming().createdAt == request.time;
       // Allow replacing an orphaned photo document ONLY when no parent admissions doc exists
       // and a valid brand-new admission record is being created atomically in the same batch.
       allow update: if isValidId(admissionId)
         && isValidAdmissionPhoto(incoming())
         && incoming().admissionId == admissionId
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active'
         && (
           (
             admissionId == incoming().cnicDigits + '_' + incoming().courseId
@@ -1346,9 +1348,7 @@ service cloud.firestore {
         )
         && !exists(/databases/$(database)/documents/admissions/$(admissionId))
         && existsAfter(/databases/$(database)/documents/admissions/$(admissionId))
-        && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
-        && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.status == 'active';
+        && incoming().createdAt == request.time;
       allow delete: if isValidId(admissionId) && (
         isOwner() ||
         (
