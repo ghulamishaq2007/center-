@@ -528,7 +528,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
   }, [loadAll]);
 
   useEffect(() => {
-    if (!user || (!canSeeStudents && !canAddStudents) || section !== 'admissions') return;
+    if (!user || (!canSeeStudents && !canAddStudents)) return;
     const unsub = onSnapshot(
       query(collection(db, 'admissions'), limit(300)),
       (admSnap) => {
@@ -544,7 +544,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (route: AppRoute) =
       }
     );
     return () => unsub();
-  }, [user, canSeeStudents, canAddStudents, section, sortAdmissions]);
+  }, [user, canSeeStudents, canAddStudents, sortAdmissions]);
 
   useEffect(() => {
     if (!isOwner || !user) {

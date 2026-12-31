@@ -177,18 +177,14 @@ service cloud.firestore {
     }
 
     function isAgeEligible(age) {
+      let infoPath = /databases/$(database)/documents/publicInfo/institute;
+      let hasInfo = exists(infoPath);
       return isNum(age, 1, 120) && (
-        (!exists(/databases/$(database)/documents/publicInfo/institute) && age >= 10 && age <= 65)
+        (!hasInfo && age >= 10 && age <= 65)
         || (
-          exists(/databases/$(database)/documents/publicInfo/institute)
-          && (
-            (!('minAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age >= 10)
-            || (('minAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age >= get(/databases/$(database)/documents/publicInfo/institute).data.minAge)
-          )
-          && (
-            (!('maxAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age <= 65)
-            || (('maxAge' in get(/databases/$(database)/documents/publicInfo/institute).data) && age <= get(/databases/$(database)/documents/publicInfo/institute).data.maxAge)
-          )
+          hasInfo
+          && age >= (('minAge' in get(infoPath).data) ? get(infoPath).data.minAge : 10)
+          && age <= (('maxAge' in get(infoPath).data) ? get(infoPath).data.maxAge : 65)
         )
       );
     }
@@ -289,8 +285,8 @@ service cloud.firestore {
         && d.dataUrl.size() >= 32
         && d.dataUrl.size() <= 900000
         && (
-          d.dataUrl[0:23] == 'data:image/jpeg;base64,' ||
-          d.dataUrl[0:22] == 'data:image/png;base64,'
+          (d.mimeType == 'image/jpeg' && d.dataUrl[0:23] == 'data:image/jpeg;base64,') ||
+          (d.mimeType == 'image/png' && d.dataUrl[0:22] == 'data:image/png;base64,')
         )
         && d.createdAt is timestamp;
     }
@@ -1391,7 +1387,6 @@ service cloud.firestore {
             && incoming().courseFee == 0
           )
         )
-        && !exists(/databases/$(database)/documents/admissions/$(admissionId))
         && incoming().whatsappNumber.matches('^03[0-9]{9}$')
         && (!('emergencyContact' in incoming()) || incoming().emergencyContact == '' || incoming().emergencyContact.matches('^03[0-9]{9}$'))
         && ('dateOfBirth' in incoming())
@@ -1461,7 +1456,6 @@ service cloud.firestore {
           ) ||
           admissionId == incoming().cnicDigits + '_' + incoming().courseId + '_demo'
         )
-        && !exists(/databases/$(database)/documents/admissionPhotos/$(admissionId))
         && existsAfter(/databases/$(database)/documents/admissions/$(admissionId))
         && incoming().createdAt == request.time;
       // Allow replacing an orphaned photo document ONLY when no parent admissions doc exists

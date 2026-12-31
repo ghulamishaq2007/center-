@@ -14,6 +14,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { OperationType, auth, db, handleFirestoreError } from './firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   AdmissionApplication,
   AdmissionStatus,
@@ -456,6 +457,8 @@ export async function submitAdmissionApplication(input: {
       const hasSignedInUser = Boolean(auth.currentUser);
       console.warn('Admission submission rejected by Firestore:', {
         code,
+        projectId: firebaseConfig.projectId,
+        databaseId: firebaseConfig.firestoreDatabaseId,
         admissionId,
         courseId: input.course.id,
         isDemo,
